@@ -31,14 +31,19 @@
 - MCP tools as the serving interface for LLM agents
 - Hybrid embeddings (dense + sparse) for storage
 - Cross-encoder for re-ranking retrieved results
+- **Ingestion**: REST API + MCP tool (ADR-001)
+- **Chunking**: Section-aware (structured) + recursive split (unknown) + contextual enrichment via LLM (ADR-002)
+- **Multi-tenancy**: Phased — single-user now, schema includes user_id from day one (ADR-003)
+- **Input types**: Structured summaries only for now; raw transcripts are TODO
+- **Access control**: Owner-only for Phase 1
 
 ## Key Technical Directions (Pending)
-- Ingestion method (webhook vs MCP tool vs REST API vs manual paste)
 - Choice of embedding models (dense + sparse)
 - Vector database / storage backend
 - Programming language and framework
 - Cross-encoder model selection
-- Meeting data schema and normalization
+- Meeting data schema finalization
+- Metadata DB choice (SQLite vs PostgreSQL)
 
 ## Meeting Platforms Targeted
 - Google Meet

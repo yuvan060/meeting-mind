@@ -10,4 +10,8 @@ Each ADR follows this format:
 - **Learning**: What did we understand from this?
 
 ## Index
-(Will be populated as decisions are made)
+| ADR | Title | Status |
+|-----|-------|--------|
+| [001](./001-ingestion-method.md) | Ingestion Method (REST API + MCP Tool) | Decided |
+| [002](./002-chunking-strategy.md) | Chunking Strategy (Section-aware + Recursive + Contextual) | Decided |
+| [003](./003-multi-tenancy.md) | Multi-Tenancy Strategy (Phased) | Decided |
