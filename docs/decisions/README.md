@@ -16,3 +16,5 @@ Each ADR follows this format:
 | [002](./002-chunking-strategy.md) | Chunking Strategy (Section-aware + Recursive + Contextual) | Decided |
 | [003](./003-multi-tenancy.md) | Multi-Tenancy Strategy (Phased) | Decided |
 | [004](./004-hierarchical-retrieval.md) | Hierarchical Retrieval with Meeting-Level Boosting | Decided |
+| [005](./005-technology-stack.md) | Technology Stack (Python, FastAPI, pgvector, BGE, SPLADE) | Decided |
+| [006](./006-framework-structure.md) | Framework & Project Structure | Decided |

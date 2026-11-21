@@ -28,9 +28,12 @@
 3. **Retrieval & Serving Layer** — Hybrid retrieval → cross-encoder re-ranking → MCP tools
 
 ## Key Technical Directions (Decided)
-- MCP tools as the serving interface for LLM agents
-- Hybrid embeddings (dense + sparse) for storage
-- Cross-encoder for re-ranking retrieved results
+- **Language**: Python + FastAPI + MCP Python SDK
+- **Storage**: PostgreSQL with pgvector (single DB for relational + dense + sparse + full-text)
+- **Dense Embedding**: BAAI/bge-large-en-v1.5 (1024 dims, local, free)
+- **Sparse Embedding**: naver/splade-cocondenser-ensembledistil (local, free)
+- **Cross-Encoder**: BAAI/bge-reranker-v2-m3 (local, free)
+- **LLM (ingestion enrichment)**: Google Gemini API
 - **Ingestion**: REST API + MCP tool (ADR-001)
 - **Chunking**: Section-aware (structured) + recursive split (unknown) + contextual enrichment via LLM (ADR-002)
 - **Multi-tenancy**: Phased — single-user now, schema includes user_id from day one (ADR-003)
@@ -39,12 +42,9 @@
 - **Access control**: Owner-only for Phase 1
 
 ## Key Technical Directions (Pending)
-- Choice of embedding models (dense + sparse)
-- Vector database / storage backend
-- Programming language and framework
-- Cross-encoder model selection
-- Meeting data schema finalization
-- Metadata DB choice (SQLite vs PostgreSQL)
+- Score fusion weights (dense vs sparse vs keyword vs meeting boost)
+- Chunk size limits and overlap strategy
+- Gemini model variant for contextual enrichment (flash vs pro)
 
 ## Meeting Platforms Targeted
 - Google Meet
