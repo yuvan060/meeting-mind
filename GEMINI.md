@@ -1,5 +1,9 @@
 # Meeting Mind — Project Rules & Context
 
+## Project Location
+- **Active Project Root**: `D:\workspace\meeting-mind`
+- **Virtual Environment**: `D:\workspace\meeting-mind\.venv` (Python 3.12.16)
+
 ## Project Identity
 - **Name**: Meeting Mind
 - **Purpose**: A Meeting Intelligence Platform — store meeting summaries/transcripts and expose them via MCP tools for LLM agents, with hybrid embedding storage and cross-encoder re-ranking.

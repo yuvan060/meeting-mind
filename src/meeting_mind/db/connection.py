@@ -4,6 +4,8 @@ Uses psycopg 3 with pgvector registration.
 """
 
 import logging
+import sys
+import asyncio
 from typing import Optional
 from contextlib import asynccontextmanager
 import psycopg
@@ -12,6 +14,10 @@ from psycopg_pool import AsyncConnectionPool
 from pgvector.psycopg import register_vector_async
 
 from meeting_mind.config import settings
+
+# On Windows, psycopg async requires SelectorEventLoop instead of default ProactorEventLoop
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 logger = logging.getLogger(__name__)
 
