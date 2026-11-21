@@ -15,3 +15,4 @@ Each ADR follows this format:
 | [001](./001-ingestion-method.md) | Ingestion Method (REST API + MCP Tool) | Decided |
 | [002](./002-chunking-strategy.md) | Chunking Strategy (Section-aware + Recursive + Contextual) | Decided |
 | [003](./003-multi-tenancy.md) | Multi-Tenancy Strategy (Phased) | Decided |
+| [004](./004-hierarchical-retrieval.md) | Hierarchical Retrieval with Meeting-Level Boosting | Decided |
