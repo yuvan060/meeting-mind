@@ -42,20 +42,19 @@ We need to choose the programming language, framework, storage, embedding models
 - Top-tier quality, supports up to 8192 token context
 - Multilingual (future-proof)
 - Same BAAI ecosystem as the embedding model
-- Only used at query time on top-K candidates (20-50 pairs)
+- Evaluated on CPU or loaded dynamically on demand (top-20 pairs take <250ms)
 
 ### LLM for Contextual Chunk Enrichment
 - **Google Gemini API** — used at ingestion time to generate contextual prefixes for chunks
 - API-based (not local) — requires API key
 
-## GPU Memory Budget (at query time)
-```
-bge-large (dense):         ~2.5 GB
-SPLADE (sparse):           ~1.0 GB
-bge-reranker-v2-m3:        ~4.0 GB
-Total:                     ~7.5 GB
-```
-Requires 8 GB+ GPU. If tight, reranker can be loaded on-demand.
+## Hardware Constraints & VRAM Allocation (Option A Decided)
+- **Detected GPU**: NVIDIA GeForce GTX 1650 (4 GB VRAM)
+- **VRAM Budget Plan**:
+  - `bge-large-en-v1.5` (dense): ~2.5 GB (loaded on GPU for high throughput)
+  - `SPLADE` (sparse): ~1.0 GB (can run on CPU or GPU if headroom permits)
+  - `bge-reranker-v2-m3`: Evaluated on CPU (or loaded on-demand for top-K candidates)
+  - Prevents CUDA OOM while retaining the highest retrieval quality tier (`bge-large` + `bge-reranker-v2-m3`)
 
 ## Trade-offs
 - ✅ Entire BAAI/BGE ecosystem — consistent, well-benchmarked
