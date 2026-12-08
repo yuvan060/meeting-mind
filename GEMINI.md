@@ -45,10 +45,13 @@
 - **Input types**: Structured summaries only for now; raw transcripts are TODO
 - **Access control**: Owner-only for Phase 1
 
-## Key Technical Directions (Pending)
-- Score fusion weights (dense vs sparse vs keyword vs meeting boost)
-- Chunk size limits and overlap strategy
-- Gemini model variant for contextual enrichment (flash vs pro)
+## Key Technical Directions (Pending / Evaluation TODOs)
+- **Score fusion strategy & tuning**: Compare Normalized Weighted Sum vs. Reciprocal Rank Fusion (RRF), and Additive vs. Multiplicative meeting boost (avoiding raw SPLADE/cosine scale mismatch)
+- **Retrieval quality evaluation**: Build labeled query/chunk test set to measure Recall@K, MRR, and NDCG@10 instead of fixed magic numbers (`0.5/0.3/0.2`, `candidate_k=20`)
+- **HNSW ANN Recall analysis**: Add pgvector HNSW indexes (`vector_cosine_ops`, `sparsevec_ip_ops`) and calculate ANN Recall@K vs exact brute-force scan while tuning `m`, `ef_construction`, and `hnsw.ef_search`
+- **Chunk size limits & token budget**: Keep chunks + contextual prefix safely within the `512` token ceiling of `bge-large-en-v1.5` and `SPLADE`
+- **Gemini model variant**: Contextual enrichment (`gemini-2.0-flash` vs alternatives)
+- **LLD & Clean Architecture Redesign**: Designing and implementing `domain` → `application` → `infrastructure` → `presentation` step-by-step with SOLID principles
 
 ## Meeting Platforms Targeted
 - Google Meet

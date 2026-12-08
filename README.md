@@ -1,24 +1,167 @@
 # Meeting Mind
 
-A Meeting Intelligence Platform that stores meeting summaries/transcripts and exposes them via MCP tools for LLM agents, with hybrid embedding storage and cross-encoder re-ranking.
+A **Meeting Intelligence Platform** that ingests meeting summaries/transcripts (Google Meet, Zoom, Microsoft Teams), stores hybrid embeddings in PostgreSQL (`pgvector`), and exposes hierarchical hybrid retrieval with cross-encoder re-ranking to LLM agents via **MCP** and a **REST API**.
 
-## Architecture (3 Layers)
+> **Project Purpose**: This is a **learning-first engineering project**. Every architectural boundary, model dimension, math formula, design pattern, and trade-off is explicitly documented in [`docs/decisions/`](./docs/decisions/README.md) and built step-by-step using SOLID principles.
 
-### 1. Ingestion Layer
-- Accepts meeting summaries/transcripts from Google Meet, Zoom, Microsoft Teams
-- Ingestion method: TBD (first architectural decision)
+---
 
-### 2. Storage & Embedding Layer
-- Hybrid embedding storage (dense + sparse vectors)
-- Technology choices: TBD
+## 1. High-Level Design (HLD)
 
-### 3. Retrieval & Serving Layer
-- Hybrid retrieval (dense + sparse)
-- Re-ranking with cross-encoder
-- Exposed as MCP tools for LLM agents
+### System Context
 
-## Project Purpose
-This is a **learning project** — every technology choice, architecture decision, and trade-off is documented with the *why* behind it.
+```mermaid
+flowchart LR
+    AGENT["LLM Agent (Claude / Cursor)"] -->|"stdio (JSON-RPC)"| MCP["MCP Server Adapter"]
+    CLIENT["User / App / Future Webhook"] -->|"HTTP (JSON)"| API["REST API Adapter (FastAPI)"]
 
-## Status
-🚧 Architecture design phase
+    MCP --> CORE["Meeting Mind Core (Use Cases + Domain)"]
+    API --> CORE
+
+    CORE -->|"Contextual Framing (Ingestion Only)"| GEMINI["Google Gemini API"]
+    CORE -->|"Local Inference (GPU + CPU)"| ML["Local ML Models (BGE-Large + SPLADE + BGE-Reranker)"]
+    CORE -->|"SQL + Hybrid Vectors"| DB["PostgreSQL 16 + pgvector"]
+```
+
+### Runtime & Hardware Layout
+
+| Component | Role | Runtime / Device |
+|---|---|---|
+| **FastAPI Server** | HTTP ingestion & search (`POST /meetings`, `POST /meetings/search`) | Local `uvicorn` (`127.0.0.1:8000`) |
+| **MCP Server** | Exposes `ingest_meeting` & `search_meetings` tools | Local `stdio` child process spawned by LLM client |
+| **Dense Embedder** | `BAAI/bge-large-en-v1.5` | **NVIDIA GTX 1650 GPU** (~2.5 GB of 4 GB VRAM) |
+| **Sparse Embedder** | `naver/splade-cocondenser-ensembledistil` | **CPU** (preserves GPU VRAM for dense model) |
+| **Cross-Encoder** | `BAAI/bge-reranker-v2-m3` | **CPU** (evaluates only top-K pairs) |
+| **Context Enricher** | Google Gemini API (with deterministic offline fallback) | Remote HTTPS at ingestion time only |
+| **Database** | PostgreSQL 16 + `pgvector v0.8.6` | Local Windows service (`localhost:5432`) |
+
+---
+
+## 2. Detailed Pipeline Flows & Vector Dimensions
+
+### Model & Vector Specifications
+
+| Stage | Model | Input Limit | Output Representation | Storage / Type in Postgres |
+|---|---|---|---|---|
+| **Dense Embedding** | `BAAI/bge-large-en-v1.5` | **512 tokens** | **1024-dim** dense float vector (L2-normalized) | `vector(1024)` (Cosine `<=>`) |
+| **Sparse Embedding** | `naver/splade-cocondenser-ensembledistil` | **512 tokens** | **30,522-dim** sparse vector (BERT WordPiece vocab; ~50–250 non-zero weights) | `sparsevec(30522)` (Inner Product `<#>`) |
+| **Keyword Search** | PostgreSQL Full-Text (`english`) | Unlimited | Stemmed lexeme inverted index | `tsvector` + GIN index (`ts_rank_cd`) |
+| **Cross-Encoder Reranker** | `BAAI/bge-reranker-v2-m3` | **8,192 tokens** max (**1,024 tokens** recommended) | **1 scalar relevance logit** per `(query, chunk)` pair → Sigmoid $\to (0, 1)$ *(Note: cross-encoders do NOT output stored vector embeddings; internal hidden size is 1024, output head is 1 score)* | Not stored (computed live at query time) |
+
+> **Why Chunk Size Matters for `512` Tokens**: Because both `bge-large-en-v1.5` and `SPLADE` truncate inputs beyond `512` tokens (~2,000 English characters), chunks are kept well under that ceiling (~1,200–1,500 chars) *including* the prepended contextual framing prefix.
+
+---
+
+### Flow A: Ingestion Pipeline (Write Path)
+
+```mermaid
+flowchart LR
+    IN["1. Summary + Metadata\n(title, desc, tags, participants)"] --> VAL["2. Validate Input\n(Domain Invariants)"]
+    VAL --> CHUNK["3. Section-Aware Chunker\n+ Recursive Fallback\n(< 512 tokens/chunk)"]
+    CHUNK --> ENRICH["4. Context Enricher\n(Gemini 1-2 sentence prefix\nor metadata fallback)"]
+    ENRICH --> EMB_M["5a. Embed Meeting (Level 1)\ntitle + description\n-> 1024d Dense + 30522d Sparse"]
+    ENRICH --> EMB_C["5b. Embed Chunks (Level 2)\ncontext_prefix + content\n-> 1024d Dense + 30522d Sparse"]
+    EMB_M --> SAVE["6. Atomic Transaction\n(meetings + chunks tables)"]
+    EMB_C --> SAVE
+```
+
+---
+
+### Flow B: Hierarchical Retrieval & Reranking Pipeline (Read Path)
+
+```mermaid
+flowchart TD
+    Q["1. User Query"] --> QEMB["2. Embed Query Once\n-> 1024d Dense (with BGE query prefix)\n-> 30522d Sparse (SPLADE)"]
+
+    QEMB --> L1["3a. Level-1 Search: meetings table\n(1024d Dense + 30522d Sparse + tsvector)\n-> Top M Meetings"]
+    QEMB --> L2["3b. Level-2 Search: chunks table\n(1024d Dense + 30522d Sparse + tsvector)\n-> Top N Candidate Chunks"]
+
+    L1 --> FUSE["4. Score Fusion + Meeting Nudge\nCombine 3 chunk signals + parent meeting boost"]
+    L2 --> FUSE
+
+    FUSE --> TOPK["5. Top-K Candidate Pool (e.g., K = 20)"]
+    TOPK --> RERANK["6. Cross-Encoder: bge-reranker-v2-m3\nScores each (query, context + content) pair -> 1 scalar logit -> sigmoid"]
+    RERANK --> OUT["7. Final Top-N Results (e.g., N = 5)"]
+```
+
+---
+
+## 3. Score Fusion & Meeting Nudging: Formulas, Reasons & Trade-offs
+
+We fuse **four retrieval signals**:
+1. **Dense ($S_{\text{dense}}$)**: Semantic cosine similarity ($1 - \text{cosine\_distance} \in [-1, 1]$). Captures meaning & synonyms.
+2. **Sparse ($S_{\text{sparse}}$)**: SPLADE negative inner product (`-1 * (sparse_vec <#> query)`). Captures exact terms + learned neural term expansions; **unbounded positive float** (e.g., `2.0` to `25.0+`).
+3. **Keyword ($S_{\text{keyword}}$)**: PostgreSQL `ts_rank_cd`. Exact stemmed word overlap; typically small floats (`0.0` to `~1.0`).
+4. **Parent Meeting Signal ($S_{\text{meeting}}$)**: Level-1 similarity of the chunk's parent meeting (hierarchical nudge).
+
+> [!IMPORTANT]
+> **The Raw Score Scale Trap**: Because $S_{\text{dense}} \in [0, 1]$, $S_{\text{sparse}} \in [0, 25+]$, and $S_{\text{keyword}} \in [0, 1]$, naive addition like `0.5 * dense + 0.3 * sparse` causes SPLADE's larger numbers to overwhelm dense similarity! Signals **must be normalized** (or fused via rank) before combining.
+
+### Option 1: Normalized Weighted Linear Sum
+First normalize each signal across the candidate pool into $[0, 1]$ via Min-Max scaling:
+$$\hat{S}_i(d) = \frac{S_i(d) - \min(S_i)}{\max(S_i) - \min(S_i) + \epsilon}$$
+
+Then combine with explicit weights + additive or multiplicative meeting nudge:
+$$S_{\text{chunk}}(d) = w_d \hat{S}_{\text{dense}}(d) + w_s \hat{S}_{\text{sparse}}(d) + w_k \hat{S}_{\text{keyword}}(d)$$
+
+* **Additive Nudge**: $S_{\text{final}}(d) = S_{\text{chunk}}(d) + \alpha \cdot \hat{S}_{\text{meeting}}(m_d)$
+* **Multiplicative Nudge**: $S_{\text{final}}(d) = S_{\text{chunk}}(d) \cdot \left(1 + \alpha \cdot \hat{S}_{\text{meeting}}(m_d)\right)$
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Preserves magnitude gaps (a `0.95` match strongly beats `0.55`). | Sensitive to outliers during min-max normalization; requires tuning weights ($w_d, w_s, w_k, \alpha$). |
+
+### Option 2: Reciprocal Rank Fusion (RRF) — Scale-Invariant
+Ignores raw score numbers completely and fuses **rank positions** ($1, 2, 3, \dots$) from each retriever (with constant $k = 60$):
+$$S_{\text{RRF}}(d) = \sum_{r \in \{\text{dense}, \text{sparse}, \text{keyword}\}} \frac{w_r}{k + \text{rank}_r(d)} + \frac{w_m}{k + \text{rank}_{\text{meeting}}(m_d)}$$
+
+| ✅ Pros | ❌ Cons |
+|---|---|
+| Zero scale/normalization headaches; handles uncalibrated SPLADE vs `ts_rank_cd` effortlessly. | Discards score confidence gaps (rank #1 with `0.99` looks nearly identical to rank #1 with `0.51`). |
+
+### Other Ways to Nudge (Boost) Results
+Beyond Level-1 meeting similarity, our `ScoreFusionStrategy` design allows layering additional nudges cleanly:
+1. **Multiplicative vs. Additive Meeting Boost**: Multiplicative scaling rewards chunks that are *both* locally strong and from the right meeting, preventing weak chunks from winning just because the meeting title matched.
+2. **Recency / Time-Decay Nudge**: Multiply or add $\exp(-\lambda \cdot \Delta t)$ when queries imply recent decisions.
+3. **Metadata / Entity Match Nudge**: Boost chunks when query tokens match `participants` or `tags`.
+4. **Data-Driven Learned Weights**: Once we build an evaluation dataset, fit $(w_d, w_s, w_k, \alpha)$ using logistic regression / grid search instead of manual constants.
+
+---
+
+## 4. Software Design: Clean / Hexagonal Architecture (SOLID)
+
+```
+src/meeting_mind/
+├── domain/             # Pure Python dataclasses & abstract interfaces (ABC Ports) — zero external libs
+├── application/        # Use Cases (IngestMeetingUseCase, SearchMeetingsUseCase) + ScoreFusionStrategy
+├── infrastructure/     # Concrete Adapters (PostgreSQL/pgvector, BGE, SPLADE, Gemini, Chunkers)
+├── presentation/       # Driving Adapters (FastAPI HTTP routes, stdio MCP server, CLI)
+└── container.py        # Composition Root (wires dependencies via Dependency Injection)
+```
+
+Key patterns used: **Ports & Adapters**, **Repository**, **Strategy**, **Composite**, **Decorator/Fallback**, and **Dependency Injection**.
+
+---
+
+## 5. Architecture Decision Records (ADRs)
+
+All technology and design decisions live in [`docs/decisions/`](./docs/decisions/README.md):
+- [ADR-001](./docs/decisions/001-ingestion-method.md): Ingestion Method (REST API + MCP Tool)
+- [ADR-002](./docs/decisions/002-chunking-strategy.md): Chunking Strategy (Section-aware + Recursive + Contextual)
+- [ADR-003](./docs/decisions/003-multi-tenancy.md): Multi-Tenancy Strategy (Phased)
+- [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): Hierarchical Retrieval with Meeting-Level Boosting
+- [ADR-005](./docs/decisions/005-technology-stack.md): Technology Stack & 4 GB VRAM Budget
+- [ADR-006](./docs/decisions/006-framework-structure.md): Framework & Project Structure
+
+---
+
+## 6. TODOs & Evaluation Roadmap
+
+- [ ] **Analyze & Benchmark Retrieval Quality (Replace Fixed Magic Numbers)**:
+  - Currently weights (`0.5 / 0.3 / 0.2`), boost (`0.25`), `candidate_k=20`, `top_k=5`, and chunk limits are hardcoded starting guesses.
+  - Build a labeled evaluation dataset of meeting summaries + test queries + expected chunks, and measure **Recall@K**, **MRR**, and **NDCG@10** across **Normalized Weighted Sum** vs **RRF** vs **Multiplicative Boost**.
+- [ ] **Calculate ANN Recall for HNSW Indexes**:
+  - Add HNSW indexes on `dense_vec` (`vector_cosine_ops`) and `sparse_vec` (`sparsevec_ip_ops`) in PostgreSQL.
+  - Benchmark **HNSW Recall@K** against exact brute-force search (`SET enable_indexscan = off`) while tuning `m`, `ef_construction`, and query-time `hnsw.ef_search`.
+- [ ] **Raw Transcript Ingestion**: Add LLM topic-segmentation pre-pass before chunking raw speaker-turn transcripts.
+- [ ] **Multi-Tenancy Phase 2**: Add `users` table, JWT issuance/validation middleware, and strict `user_id` isolation.
