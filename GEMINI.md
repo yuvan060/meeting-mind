@@ -41,7 +41,7 @@
 - **Ingestion**: REST API + MCP tool (ADR-001)
 - **Chunking**: Section-aware (structured) + recursive split (unknown) + contextual enrichment via LLM (ADR-002)
 - **Multi-tenancy**: Phased — single-user now, schema includes user_id from day one (ADR-003)
-- **Retrieval**: Hierarchical — parallel search on meetings + chunks, meeting-level boosting, cross-encoder re-rank (ADR-004)
+- **Retrieval**: One-step parallel search on meetings + chunks, `MaxP` aggregation, 4-way RRF soft meeting boost (Dense + Sparse SPLADE + Keyword `tsvector` + Parent Meeting rank), cross-encoder re-rank (ADR-004)
 - **Input types**: Structured summaries only for now; raw transcripts are TODO
 - **Access control**: Owner-only for Phase 1
 

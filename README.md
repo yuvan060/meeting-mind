@@ -73,16 +73,18 @@ flowchart LR
 flowchart TD
     Q["1. User Query"] --> QEMB["2. Embed Query Once\n-> 1024d Dense (with BGE query prefix)\n-> 30522d Sparse (SPLADE)"]
 
-    QEMB --> L1["3a. Level-1 Search: meetings table\n(1024d Dense + 30522d Sparse + tsvector)\n-> Top M Meetings"]
-    QEMB --> L2["3b. Level-2 Search: chunks table\n(1024d Dense + 30522d Sparse + tsvector)\n-> Top N Candidate Chunks"]
+    QEMB --> L1["3a. Level-1 Search: meetings table\n(Dense + Sparse + tsvector)\n+ MaxP chunk aggregation\n-> Ranked Meeting IDs"]
+    QEMB --> L2["3b. Level-2 Search: chunks table\nSeparate ranked lists for:\nDense, Sparse (SPLADE), Keyword (tsvector)"]
 
-    L1 --> FUSE["4. Score Fusion + Meeting Nudge\nCombine 3 chunk signals + parent meeting boost"]
-    L2 --> FUSE
+    L1 --> RRF["4. 4-Way RRF Score Fusion (Soft Boost)\nCombine chunk dense/sparse/keyword ranks\n+ inherited parent meeting rank"]
+    L2 --> RRF
 
-    FUSE --> TOPK["5. Top-K Candidate Pool (e.g., K = 20)"]
+    RRF --> TOPK["5. Top-K Candidate Pool (e.g., K = 20)"]
     TOPK --> RERANK["6. Cross-Encoder: bge-reranker-v2-m3\nScores each (query, context + content) pair -> 1 scalar logit -> sigmoid"]
     RERANK --> OUT["7. Final Top-N Results (e.g., N = 5)"]
 ```
+
+*(Selected in [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): **1-Step Soft Boost via 4-Way RRF + `MaxP`** — avoids hard-cutoff recall loss while letting us benchmark against 2-Step Hard Filtering in our Evaluation TODO.)*
 
 ---
 
@@ -149,7 +151,7 @@ All technology and design decisions live in [`docs/decisions/`](./docs/decisions
 - [ADR-001](./docs/decisions/001-ingestion-method.md): Ingestion Method (REST API + MCP Tool)
 - [ADR-002](./docs/decisions/002-chunking-strategy.md): Chunking Strategy (Section-aware + Recursive + Contextual)
 - [ADR-003](./docs/decisions/003-multi-tenancy.md): Multi-Tenancy Strategy (Phased)
-- [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): Hierarchical Retrieval with Meeting-Level Boosting
+- [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): Hierarchical Retrieval (1-Step Soft Boost via 4-Way RRF + MaxP)
 - [ADR-005](./docs/decisions/005-technology-stack.md): Technology Stack & 4 GB VRAM Budget
 - [ADR-006](./docs/decisions/006-framework-structure.md): Framework & Project Structure
 
@@ -159,7 +161,11 @@ All technology and design decisions live in [`docs/decisions/`](./docs/decisions
 
 - [ ] **Analyze & Benchmark Retrieval Quality (Replace Fixed Magic Numbers)**:
   - Currently weights (`0.5 / 0.3 / 0.2`), boost (`0.25`), `candidate_k=20`, `top_k=5`, and chunk limits are hardcoded starting guesses.
-  - Build a labeled evaluation dataset of meeting summaries + test queries + expected chunks, and measure **Recall@K**, **MRR**, and **NDCG@10** across **Normalized Weighted Sum** vs **RRF** vs **Multiplicative Boost**.
+  - Build a labeled evaluation dataset (20–50 realistic queries + expected chunks) and measure **Recall@K**, **MRR**, and **NDCG@10** across:
+    - **1-Step Soft Boost** vs **2-Step Hard Filter**
+    - **4-Way RRF** vs **Normalized Weighted Sum** vs **Multiplicative Boost**
+    - **`MaxP`** vs **`SumP`** meeting aggregation
+    - **With vs Without `tsvector` keyword search** alongside SPLADE (testing acronyms, ticket IDs, exact names)
 - [ ] **Calculate ANN Recall for HNSW Indexes**:
   - Add HNSW indexes on `dense_vec` (`vector_cosine_ops`) and `sparse_vec` (`sparsevec_ip_ops`) in PostgreSQL.
   - Benchmark **HNSW Recall@K** against exact brute-force search (`SET enable_indexscan = off`) while tuning `m`, `ef_construction`, and query-time `hnsw.ef_search`.
