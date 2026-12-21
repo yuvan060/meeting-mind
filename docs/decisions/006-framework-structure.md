@@ -1,84 +1,69 @@
-# ADR-006: Framework & Project Structure
+# ADR-006: Clean/Hexagonal Architecture, Process Topology & Project Structure
 
-**Status**: Decided  
-**Date**: 2026-11-21
+**Status**: Decided (Updated 2026-12-21)  
+**Date**: 2026-11-21 (Revised 2026-12-21)
 
 ## Context
-Define the Python project structure, framework choices, and how the components connect.
+The initial prototype coupled FastAPI routes, MCP server handlers, SQL queries, and ML models together via global singletons—violating SOLID principles and creating GPU VRAM collision risk if FastAPI and `stdio` MCP ran simultaneously.
 
 ## Decision
 
-### Framework Stack
-- **FastAPI** — REST API server (ingestion endpoints, search endpoints, auth)
-- **MCP Python SDK** — stdio MCP server (wraps REST API for LLM agents)
-- **sentence-transformers / FlagEmbedding** — embedding model inference
-- **psycopg / asyncpg** — PostgreSQL async driver
-- **SQLAlchemy** — ORM for relational data (optional, may use raw SQL)
-- **Pydantic** — data validation (built into FastAPI)
-- **PyJWT** — JWT token creation and validation (Phase 2)
+### 1. Software Architecture: Ports & Adapters (Hexagonal) + SOLID
+- **`domain/`**: Pure Python `@dataclass` entities, value objects (`SparseVector`), domain exceptions, and focused `ABC` ports (`ChunkingStrategy`, `ContextEnricher`, `DenseEmbedder`, `SparseEmbedder`, `Reranker`, `ScoreFusionStrategy`, `MeetingRepository`). Zero framework/DB/ML imports.
+- **`application/`**: Use Cases (`IngestMeetingUseCase`, `SearchMeetingsUseCase`, `ManageMeetingsUseCase`) and `ScoreFusionStrategy` implementations (`FourWayRRFFusion`, etc.) wired solely via constructor Dependency Injection.
+- **`infrastructure/`**: Concrete adapters for chunking (Composite: Section-aware + Recursive + WordPiece token budgeting), Gemini batched enrichment + metadata fallback, local ML inference (with single-flight GPU safety), and PostgreSQL + `pgvector` (`psycopg[binary,pool]` + `pgvector`).
+- **`presentation/`**: Driving adapters (`FastAPI` REST server, thin `stdio` MCP client, CLI).
+- **`container.py`**: Single Composition Root wiring concrete adapters into use cases.
 
-### Project Structure
+### 2. Process Topology (Single ML Host Daemon)
+```text
+LLM Agent (Claude / Cursor)
+   │  (stdio JSON-RPC)
+   ▼
+Thin MCP Client (httpx) ──HTTP──► FastAPI REST Server (127.0.0.1:8000) ──► PostgreSQL 16 (pgvector)
+                                         ▲             │
+Direct Clients / UI / Webhooks ──────────┘             ▼
+                                             Local ML Models (Single GPU/CPU Process)
+                                             Google Gemini API (Batched Ingestion)
 ```
+- **FastAPI** is the single long-lived process hosting the DB connection pool and local ML models.
+- **MCP (`stdio`)** is a lightweight `httpx` wrapper calling FastAPI's HTTP endpoints—preventing dual-process 4 GB VRAM collisions and slow MCP cold-starts.
+
+### 3. Project Structure
+```text
 meeting-mind/
-├── GEMINI.md                     # Project rules (persistent context)
-├── README.md
-├── pyproject.toml                # Python project config
-├── .env.example                  # Required env vars template
-├── docs/
-│   └── decisions/                # Architecture Decision Records
-├── src/
-│   └── meeting_mind/
-│       ├── __init__.py
-│       ├── config.py             # Configuration loading
-│       ├── models/               # Pydantic schemas
-│       │   ├── meeting.py        # Meeting, Chunk schemas
-│       │   └── search.py         # Search request/response schemas
-│       ├── db/
-│       │   ├── connection.py     # PostgreSQL connection
-│       │   ├── migrations/       # Schema migrations
-│       │   └── repositories/     # Data access layer
-│       │       ├── meeting.py
-│       │       └── chunk.py
-│       ├── ingestion/
-│       │   ├── parser.py         # Input parsing (structured summaries)
-│       │   ├── chunker.py        # Section-aware + recursive splitting
-│       │   └── enricher.py       # LLM contextual enrichment (Gemini)
-│       ├── embedding/
-│       │   ├── dense.py          # bge-large wrapper
-│       │   └── sparse.py         # SPLADE wrapper
-│       ├── retrieval/
-│       │   ├── searcher.py       # Hybrid search (dense + sparse + keyword)
-│       │   ├── fusion.py         # Score fusion + meeting-level boosting
-│       │   └── reranker.py       # Cross-encoder re-ranking
-│       ├── api/
-│       │   ├── app.py            # FastAPI application
-│       │   ├── routes/
-│       │   │   ├── meetings.py   # Ingestion endpoints
-│       │   │   └── search.py     # Search endpoints
-│       │   └── middleware/
-│       │       └── auth.py       # JWT auth (Phase 2)
-│       └── mcp/
-│           └── server.py         # MCP stdio server
-├── tests/
-│   ├── test_chunker.py
-│   ├── test_embedding.py
-│   ├── test_retrieval.py
-│   └── test_api.py
-└── scripts/
-    └── setup.py                  # CLI setup (config + DB init)
-```
-
-## Component Communication
-```
-MCP Server (stdio) ──→ REST API (FastAPI) ──→ PostgreSQL
-                                             ↕
-                              Embedding Models (local)
-                              Gemini API (remote, ingestion only)
+├── GEMINI.md                     # Persistent project rules & context
+├── README.md                     # HLD, dimensions, fusion math, roadmap
+├── pyproject.toml                # Package config & CLI/MCP entrypoints
+├── .env.example                  # Config template
+├── docs/decisions/               # Architecture Decision Records
+├── src/meeting_mind/
+│   ├── __init__.py
+│   ├── container.py              # Composition Root (DI)
+│   ├── domain/
+│   │   ├── entities.py           # Pure entities & SparseVector value object
+│   │   ├── exceptions.py         # Domain exceptions
+│   │   └── ports/                # Focused ABC interfaces
+│   ├── application/
+│   │   ├── dto.py                # Use-case input/output DTOs
+│   │   ├── services/             # ScoreFusionStrategy implementations
+│   │   └── use_cases/            # Ingest, Search, Get/List/Delete
+│   ├── infrastructure/
+│   │   ├── config.py             # Pydantic settings
+│   │   ├── chunking/             # Section-aware + Recursive + WordPiece TokenCounter
+│   │   ├── enrichment/           # Batched Gemini + Deterministic Metadata Fallback
+│   │   ├── ml/                   # Dense, Sparse, Reranker adapters
+│   │   └── persistence/postgres/ # Pool, schema.sql, PostgresMeetingRepository
+│   └── presentation/
+│       ├── api/                  # FastAPI app, Pydantic schemas, routes, error handlers
+│       ├── mcp/                  # Thin httpx stdio MCP server
+│       └── cli.py                # CLI runner (`init-db`, `serve`, `mcp`)
+└── tests/                        # Unit tests (mocked ports) & integration tests
 ```
 
 ## Trade-offs
-- ✅ Clear separation of concerns — each module has one job
-- ✅ FastAPI handles async well for concurrent searches
-- ✅ MCP server wraps API — no duplicate logic
-- ❌ More files/directories than a minimal project
-- ❌ SQLAlchemy adds abstraction (may switch to raw SQL for learning)
+- ✅ Strict SOLID adherence: every component is unit-testable in milliseconds without DB or GPU
+- ✅ FastAPI + thin MCP prevents CUDA OOM across multiple client processes and keeps MCP startup instant
+- ✅ Raw SQL via `psycopg` + `pgvector` gives complete visibility into CTEs, ranks, and HNSW behavior for learning
+- ❌ FastAPI server must be running before MCP tool calls succeed (MCP returns a clear startup error if unreachable)
+- ❌ Slightly more boilerplate (`domain/` ↔ `presentation/` mapping) than monolithic scripts

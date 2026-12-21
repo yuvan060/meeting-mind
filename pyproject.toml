@@ -28,8 +28,8 @@ dev = [
 ]
 
 [project.scripts]
-meeting-mind = "meeting_mind.cli:main"
-meeting-mind-mcp = "meeting_mind.mcp.server:main"
+meeting-mind = "meeting_mind.presentation.cli:main"
+meeting-mind-mcp = "meeting_mind.presentation.mcp.server:main"
 
 [build-system]
 requires = ["hatchling"]

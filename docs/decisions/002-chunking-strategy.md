@@ -1,36 +1,35 @@
-# ADR-002: Chunking Strategy
+# ADR-002: Chunking & Contextual Enrichment Strategy
 
-**Status**: Decided  
-**Date**: 2026-11-13
+**Status**: Decided (Updated 2026-12-21)  
+**Date**: 2026-11-13 (Revised 2026-12-21)
 
 ## Context
-Meeting summaries need to be chunked before embedding. The chunking strategy directly impacts retrieval quality. We need to handle both structured (AI-generated summaries with headings) and unstructured/unknown format inputs.
+Meeting summaries need to be chunked before embedding. Both `BAAI/bge-large-en-v1.5` and `SPLADE` silently truncate inputs beyond **512 WordPiece tokens**. Furthermore, chunking blindly without global framing loses context, while calling an LLM sequentially per chunk adds latency and rate-limit risk.
 
 ## Options Considered
 1. **Fixed-size window** — split every N tokens/characters
-2. **Section-aware** — split at heading boundaries (##, ###)
-3. **Recursive splitting** — progressively try larger boundaries first (\n\n → \n → . → space)
+2. **Section-aware** — split at heading boundaries (`##`, `###`)
+3. **Recursive splitting** — progressively try larger boundaries first (`\n\n` → `\n` → `.` → space)
 4. **Semantic chunking** — use embedding similarity to detect topic boundaries
 
 ## Decision
-- **Structured summaries** → Section-aware chunking (split at heading boundaries, keep metadata)
-- **Unknown/unstructured formats** → Recursive splitting (respects natural text boundaries)
-- **Both types** → Contextual enrichment via LLM before embedding
-
-### Why recursive splitting over fixed windows?
-Recursive splitting tries the largest semantic boundary first (paragraphs, then lines, then sentences) and only falls back to smaller boundaries if a chunk exceeds the max size. This means sections that fit within the size limit stay intact, while oversized sections degrade gracefully along natural boundaries — not at arbitrary character positions.
-
-### Why contextual chunking?
-Each chunk gets an LLM-generated contextual prefix (e.g., "This chunk is from a sprint planning meeting on Nov 13, discussing the OAuth2 authentication flow"). This prefix is prepended before embedding, so the vector captures the full context. This is a one-time cost at ingestion and compounds with cross-encoder re-ranking at query time.
+- **Structured summaries** → Section-aware chunking (split at heading boundaries, keep section metadata)
+- **Unknown/unstructured or oversized sections** → Recursive splitting (respects natural text boundaries)
+- **Token Budgeting (WordPiece-Aware)**: Enforce chunk sizes using the actual BERT WordPiece tokenizer (`max_chunk_tokens ≈ 380`), reserving headroom (`max_prefix_tokens ≈ 100`) so `context_prefix + content` stays strictly `<= 512` tokens.
+- **Batched Contextual Enrichment**:
+  - Send all chunks of a meeting to **Google Gemini** in **1 batched structured JSON call** per meeting (instead of 1 sequential call per chunk).
+  - Include an `ENABLE_CLOUD_ENRICHMENT` toggle (`true`/`false`) for privacy-sensitive meetings.
+  - Fall back automatically per-chunk to a deterministic metadata template (`Title | Section | Date | Participants`) when Gemini is disabled, missing a key, or rate-limited.
 
 ## Trade-offs
 - ✅ Section-aware preserves document structure for well-formatted input
 - ✅ Recursive splitting handles any format without breaking mid-thought
-- ✅ Contextual chunking dramatically improves retrieval quality
-- ❌ Contextual chunking adds LLM cost at ingestion (one-time per meeting)
-- ❌ Two chunking paths = more code to maintain
+- ✅ Explicit 512-token budget eliminates silent tail truncation in `bge-large` and `SPLADE`
+- ✅ 1 batched Gemini call per meeting cuts latency and `429` rate-limit risk vs N sequential calls
+- ✅ `ENABLE_CLOUD_ENRICHMENT=false` lets users keep confidential meetings 100% local
+- ❌ Requires loading/sharing the BERT WordPiece tokenizer inside chunking
 
 ## What We Learned
-- Chunking quality is the foundation of retrieval quality — garbage chunks → garbage retrieval
-- Contextual enrichment at ingestion time (slightly more latency) yields better re-ranking downstream because the cross-encoder has richer signal to compare query vs. chunk
-- Raw transcript support is deferred (TODO) — will need LLM-based topic segmentation before chunking
+- Character heuristics (`~1,500 chars`) break on URLs, ticket IDs, and code snippets; always budget tokens with the target model's tokenizer when a hard `512`-token ceiling exists.
+- Contextual framing compounds with cross-encoder re-ranking at query time, while keeping a deterministic fallback guarantees ingestion resilience.
+- Raw speaker-turn transcript segmentation remains deferred (TODO).

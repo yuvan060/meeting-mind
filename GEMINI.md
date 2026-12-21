@@ -17,43 +17,37 @@
 - Use analogies and mental models where helpful.
 - If a concept is new to the user, explain it before using it.
 
-### Architecture Decisions
-- All major decisions are tracked in `docs/decisions/` as Architecture Decision Records (ADRs).
-- Each ADR captures: Context, Options Considered, Decision, Trade-offs, and What We Learned.
-
-### Code Quality
+### Architecture & Code Quality
+- Follow **Clean / Hexagonal Architecture** (`domain` → `application` → `infrastructure` → `presentation` + `container.py`) and **SOLID** principles (ADR-006).
+- `domain/` must stay pure Python (zero FastAPI, PyTorch, Gemini, or psycopg dependencies).
+- Track all major decisions in `docs/decisions/` as Architecture Decision Records (ADRs).
 - Write clean, well-commented code — comments explain *why*, not *what*.
-- Every module should have a clear single responsibility.
-- Tests are not optional — they're part of learning.
+- Tests are not optional — unit tests must mock domain ports without requiring DB or GPU.
 
-## Project Scope (Layers)
-1. **Ingestion Layer** — How meeting data enters the system (decision pending)
-2. **Storage & Embedding Layer** — Hybrid embedding (dense + sparse vectors)
-3. **Retrieval & Serving Layer** — Hybrid retrieval → cross-encoder re-ranking → MCP tools
+## Decided Architecture & Stack
+- **Language & Stack**: Python 3.12 (`torch==2.14.1+cu130`), FastAPI, MCP Python SDK, `psycopg[binary,pool]` + `pgvector`, `transformers` / `sentence-transformers` (ADR-005, ADR-006)
+- **Process Topology**: FastAPI (`127.0.0.1:8000`) is the single daemon hosting DB + ML models; `stdio` MCP server is a thin `httpx` client wrapping FastAPI (ADR-006)
+- **Storage**: PostgreSQL 16 + `pgvector v0.8.6` (`vector(1024)`, `sparsevec(30522)`, `tsvector` GIN)
+- **ML Models & Verified GTX 1650 Execution (`BF16` GPU Co-Residency)**:
+  - Dense: `BAAI/bge-large-en-v1.5` (1024 dims, 512-token max) — `CUDA BF16`
+  - Sparse: `naver/splade-cocondenser-ensembledistil` (30522 dims, 512-token max) — `CUDA BF16`
+  - Cross-Encoder: `BAAI/bge-reranker-v2-m3` (`bs=4`, 1 scalar score) — `CUDA BF16` (`~2.09 GB` peak VRAM across all 3 models, `~4.0 s` for 20 × ~400-tok chunks; avoids slow GTX 1650 `FP16` and `23 s` CPU)
+- **Ingestion & Chunking (ADR-001, ADR-002)**:
+  - REST API + thin MCP tool (`ingest_meeting`, `search_meetings`, plus meeting CRUD & `content_hash` deduplication)
+  - Section-aware + recursive splitting, budgeted with BERT WordPiece tokenizer (`~380` chunk tokens + `~100` prefix tokens `<= 512`)
+  - **Batched** Gemini enrichment (1 structured call per meeting) with `ENABLE_CLOUD_ENRICHMENT` privacy toggle and deterministic metadata fallback
+  - Structured summaries only for now; raw transcripts are TODO
+- **Retrieval (ADR-004)**:
+  - One-step parallel search + Soft Meeting Boost via **4-Way RRF** (`dense_rank`, `sparse_rank`, `keyword_rank`, `parent_meeting_rank`) + Cross-Encoder reranking
+  - Level-1 (`meetings`) uses meeting metadata 3-way RRF only (`MaxP` deferred to beta/evaluation experiments)
+  - Keyword search uses `OR`-joined stemmed `tsquery` on `section_title + content` (excluding `context_prefix`)
+- **Multi-Tenancy (ADR-003)**:
+  - Non-nullable `user_id UUID NOT NULL` everywhere (`DEFAULT_USER_ID` in Phase 1); Phase 2 adds `users` table + JWT auth + `hnsw.iterative_scan`
 
-## Key Technical Directions (Decided)
-- **Language**: Python + FastAPI + MCP Python SDK
-- **Storage**: PostgreSQL with pgvector (single DB for relational + dense + sparse + full-text)
-- **Dense Embedding**: BAAI/bge-large-en-v1.5 (1024 dims, local, free)
-- **Sparse Embedding**: naver/splade-cocondenser-ensembledistil (local, free)
-- **Cross-Encoder**: BAAI/bge-reranker-v2-m3 (local, free)
-- **LLM (ingestion enrichment)**: Google Gemini API
-- **Ingestion**: REST API + MCP tool (ADR-001)
-- **Chunking**: Section-aware (structured) + recursive split (unknown) + contextual enrichment via LLM (ADR-002)
-- **Multi-tenancy**: Phased — single-user now, schema includes user_id from day one (ADR-003)
-- **Retrieval**: One-step parallel search on meetings + chunks, `MaxP` aggregation, 4-way RRF soft meeting boost (Dense + Sparse SPLADE + Keyword `tsvector` + Parent Meeting rank), cross-encoder re-rank (ADR-004)
-- **Input types**: Structured summaries only for now; raw transcripts are TODO
-- **Access control**: Owner-only for Phase 1
-
-## Key Technical Directions (Pending / Evaluation TODOs)
-- **Score fusion strategy & tuning**: Compare Normalized Weighted Sum vs. Reciprocal Rank Fusion (RRF), and Additive vs. Multiplicative meeting boost (avoiding raw SPLADE/cosine scale mismatch)
-- **Retrieval quality evaluation**: Build labeled query/chunk test set to measure Recall@K, MRR, and NDCG@10 instead of fixed magic numbers (`0.5/0.3/0.2`, `candidate_k=20`)
-- **HNSW ANN Recall analysis**: Add pgvector HNSW indexes (`vector_cosine_ops`, `sparsevec_ip_ops`) and calculate ANN Recall@K vs exact brute-force scan while tuning `m`, `ef_construction`, and `hnsw.ef_search`
-- **Chunk size limits & token budget**: Keep chunks + contextual prefix safely within the `512` token ceiling of `bge-large-en-v1.5` and `SPLADE`
-- **Gemini model variant**: Contextual enrichment (`gemini-2.0-flash` vs alternatives)
-- **LLD & Clean Architecture Redesign**: Designing and implementing `domain` → `application` → `infrastructure` → `presentation` step-by-step with SOLID principles
+## Pending / Beta Evaluation TODOs
+- **Retrieval quality benchmark (20–50 labeled queries)**: Measure Recall@K, MRR, NDCG@10 comparing 1-step vs 2-step, metadata Level-1 vs `MaxP` vs `SumP`, 4-way RRF vs normalized weighted sum, and with/without `tsvector`
+- **HNSW ANN Recall analysis**: Add HNSW indexes (`vector_cosine_ops`, `sparsevec_ip_ops`) and calculate ANN Recall@K vs exact brute-force scan while tuning `m`, `ef_construction`, `hnsw.ef_search`, and `hnsw.iterative_scan`
+- **LLD & Implementation**: Design component interactions and build `domain/` → `application/` → `infrastructure/` → `presentation/` step by step
 
 ## Meeting Platforms Targeted
-- Google Meet
-- Zoom
-- Microsoft Teams
+- Google Meet, Zoom, Microsoft Teams

@@ -1,21 +1,21 @@
 # ADR-003: Multi-Tenancy Strategy
 
-**Status**: Decided (phased)  
-**Date**: 2026-11-13
+**Status**: Decided (phased, Updated 2026-12-21)  
+**Date**: 2026-11-13 (Revised 2026-12-21)
 
 ## Context
-If the system scales to multiple users, we need to handle authentication, data isolation, and access control. The question is: how much do we build now vs. later, and what schema decisions do we make now to avoid painful migrations?
+If the system scales to multiple users, we need to handle authentication, data isolation, and access control cleanly without painful schema migrations or Phase-2 SQL `NULL` bugs.
 
 ## Options Considered
 
 ### Authentication
 1. **No auth** — single-user, local development
 2. **API key per user** — simple, stateless
-3. **JWT tokens** — stateless, supports multiple clients
+3. **JWT tokens** — stateless, supports both REST UI and thin stdio MCP clients
 4. **OAuth2** — federated identity (Google/Microsoft sign-in)
 
 ### Data Isolation
-1. **Shared storage + user_id filter** — one DB, filter per query
+1. **Shared storage + `user_id` filter (`NOT NULL`)** — one DB, strict tenant filter on every query
 2. **Collection-per-tenant** — separate vector collection per user
 3. **Hybrid** — relational DB for metadata/auth + tenant-scoped vector collections
 
@@ -27,20 +27,20 @@ If the system scales to multiple users, we need to handle authentication, data i
 
 ## Decision
 **Phased approach**:
-1. **Phase 1 (now)**: Single-user, no auth. But schema includes `user_id` and `meeting_id` from day one.
-2. **Phase 2**: API key auth + user_id filter (shared storage, Pattern A).
-3. **Phase 3**: Collection-per-tenant if harder isolation is needed.
+1. **Phase 1 (now)**: Single-user local operation, **non-nullable `user_id UUID NOT NULL`** on both `meetings` and `chunks`, populated with a deterministic `DEFAULT_USER_ID` from configuration.
+2. **Phase 2**: **JWT authentication** (`PyJWT`) + `users` table + strict `WHERE user_id = $1` isolation across REST API and MCP (`ADR-006`).
+3. **Phase 3**: Collection-per-tenant or OAuth2/OIDC if harder isolation or enterprise SSO is needed.
 4. **Access control**: Owner-only first, sharing later.
 
-## Key Schema Decision
-Include `user_id` in both the metadata DB and as denormalized metadata in the vector store. This makes the isolation pattern swappable without schema migration.
+## Key Schema & Index Decision
+- Never allow `user_id IS NULL` in queries or schema (`WHERE user_id = NULL` evaluates to `UNKNOWN` in SQL and invites silent filter-bypass bugs).
+- When HNSW indexes are enabled alongside `WHERE user_id = $1` in Phase 2+, configure `pgvector 0.8.6` `SET LOCAL hnsw.iterative_scan = relaxed_order` so small tenants do not suffer HNSW post-filtering recall collapse.
 
 ## Trade-offs
-- ✅ No auth overhead while learning the core pipeline
-- ✅ Schema is multi-tenant ready from day one — no migration needed
-- ✅ Phased approach = learn incrementally
-- ❌ No actual isolation in Phase 1 (acceptable for learning)
-- ❌ Shared storage (Phase 2) has theoretical data leakage risk if filter is missed
+- ✅ Zero auth overhead while learning and building Phase 1
+- ✅ `NOT NULL user_id` makes Phase 1 → Phase 2 transition bug-free with zero schema migration
+- ✅ JWT works uniformly across future web UI and `stdio` MCP → HTTP FastAPI flows
+- ❌ Shared storage (Phase 2) requires disciplined tenant scoping on every repository query
 
 ## What We Learned
-Multi-tenancy is a spectrum, not a binary. The cheapest investment is making the data model tenant-aware from the start, even if the auth/isolation layers come later.
+Making `user_id` non-nullable from day one (using a fixed local UUID in Phase 1) prevents nullable SQL filter bugs while keeping the database schema migration-free for JWT multi-tenancy.

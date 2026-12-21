@@ -1,65 +1,52 @@
-# ADR-005: Technology Stack
+# ADR-005: Technology Stack & GTX 1650 Hardware Budget
 
-**Status**: Decided  
-**Date**: 2026-11-21
+**Status**: Decided (Updated 2026-12-21)  
+**Date**: 2026-11-21 (Revised 2026-12-21)
 
 ## Context
-We need to choose the programming language, framework, storage, embedding models, and re-ranking model for the Meeting Mind platform.
+We need to choose the programming language, framework, storage, embedding models, re-ranking model, and exact GPU/CPU execution configuration for our local **NVIDIA GeForce GTX 1650 (4 GB VRAM, Turing `sm_75`, WDDM ~3.29 GB free)**.
 
 ## Decisions
 
-### Language & Framework
-- **Python** — natural fit for the ML/embedding ecosystem (sentence-transformers, FlagEmbedding)
-- **FastAPI** — modern async Python web framework for the REST API
-- **MCP Python SDK** — for the stdio MCP server
+### Language, Runtime & Framework
+- **Python 3.12** with **CUDA PyTorch (`torch==2.14.1+cu130`)** (`--index-url https://download.pytorch.org/whl/cu130`)
+- **FastAPI** — single async HTTP daemon hosting DB pool & ML models (`127.0.0.1:8000`)
+- **MCP Python SDK** — thin `httpx` `stdio` client forwarding tool calls to FastAPI
+- **psycopg 3 (`psycopg[binary,pool]`) + `pgvector`** — async PostgreSQL driver with `WindowsSelectorEventLoopPolicy` on Windows
 
 ### Storage
-- **PostgreSQL with pgvector** — single database for everything:
-  - Relational data (meetings, users, auth)
-  - Dense vectors (`vector(1024)` type via pgvector)
-  - Sparse vectors (`sparsevec` type via pgvector)
-  - Full-text search (`tsvector` for keyword matching)
-- Why not a separate vector DB (Qdrant, Chroma)?
-  - Single DB = simpler ops, one backup, one connection
-  - pgvector supports both dense and sparse vectors
-  - Full-text search is built into PostgreSQL
-  - At our scale (hundreds to low thousands of meetings), pgvector performance is sufficient
+- **PostgreSQL 16 with `pgvector v0.8.6`** — single database for everything:
+  - Relational metadata (`meetings`, `chunks`, future `users`)
+  - Dense vectors (`vector(1024)`)
+  - Sparse vectors (`sparsevec(30522)`)
+  - Full-text keyword search (`tsvector` + GIN index)
 
 ### Dense Embedding Model
-- **BAAI/bge-large-en-v1.5** (1024 dims, ~1.3 GB)
-- Local, free, runs via sentence-transformers
-- Top-tier English retrieval quality (~54.3 NDCG@10 on MTEB Retrieval)
-- Fallback plan: if too heavy for hardware, drop to bge-base (768d, 440 MB) or bge-small (384d, 130 MB)
+- **`BAAI/bge-large-en-v1.5`** (1024 dims, 512-token max sequence length, local, free)
 
 ### Sparse Embedding Model
-- **naver/splade-cocondenser-ensembledistil** (~500 MB)
-- Learned sparse vectors with term expansion (better than BM25)
-- Local, free
-- Outputs sparse weight vectors stored in pgvector's `sparsevec` type
+- **`naver/splade-cocondenser-ensembledistil`** (30,522 dims, 512-token max sequence length, local, free)
 
 ### Cross-Encoder (Re-ranker)
-- **BAAI/bge-reranker-v2-m3** (~2.2 GB)
-- Top-tier quality, supports up to 8192 token context
-- Multilingual (future-proof)
-- Same BAAI ecosystem as the embedding model
-- Evaluated on CPU or loaded dynamically on demand (top-20 pairs take <250ms)
+- **`BAAI/bge-reranker-v2-m3`** (up to 8,192-token context; 1,024 recommended; outputs 1 scalar logit $\to$ sigmoid)
 
 ### LLM for Contextual Chunk Enrichment
-- **Google Gemini API** — used at ingestion time to generate contextual prefixes for chunks
-- API-based (not local) — requires API key
+- **Google Gemini API (`gemini-2.0-flash`)** — 1 batched structured JSON call per meeting at ingestion time
+- Includes `ENABLE_CLOUD_ENRICHMENT` privacy toggle and deterministic metadata fallback
 
-## Hardware Constraints & VRAM Allocation (Option A Decided)
-- **Detected GPU**: NVIDIA GeForce GTX 1650 (4 GB VRAM)
-- **VRAM Budget Plan**:
-  - `bge-large-en-v1.5` (dense): ~2.5 GB (loaded on GPU for high throughput)
-  - `SPLADE` (sparse): ~1.0 GB (can run on CPU or GPU if headroom permits)
-  - `bge-reranker-v2-m3`: Evaluated on CPU (or loaded on-demand for top-K candidates)
-  - Prevents CUDA OOM while retaining the highest retrieval quality tier (`bge-large` + `bge-reranker-v2-m3`)
+## Verified Hardware & VRAM Allocation (GTX 1650 `BF16` Co-Residency)
+Empirical benchmarking (`20 × ~400-token` chunks) on the **NVIDIA GeForce GTX 1650 (`sm_75`, TU117 without Tensor Cores)** uncovered a critical hardware property:
+- Native **`FP16`** GEMMs run **~4.7× slower** than `FP32`/`BF16` on GTX 1650 (`16.43 s` vs `4.00 s` for 20-chunk reranking, while CPU `FP32` took `22.96 s`).
+- Running **all 3 models co-resident on GPU in `torch.bfloat16` (`bs=4`)** keeps weights compact in VRAM while utilizing full-speed FP32 CUDA compute pipes:
+  - Total co-resident model weights: **`1,939.72 MiB`**
+  - Dense query latency: **`45.75 ms`**
+  - Sparse SPLADE query latency: **`13.98 ms`**
+  - Cross-Encoder rerank latency (20 × ~400-token chunks, `bs=4`): **`4.00 s`** (5.74× faster than CPU `FP32`, ~0.005–0.007 score delta vs `FP32`)
+  - Peak VRAM during reranking: **`2,095.09 MiB`** (**`~1,169 MiB`** free WDDM headroom remaining)
 
 ## Trade-offs
-- ✅ Entire BAAI/BGE ecosystem — consistent, well-benchmarked
-- ✅ All models run locally and free (except Gemini for chunk enrichment)
-- ✅ Single database (PostgreSQL) for everything
-- ❌ Three ML models to manage (dense + sparse + reranker)
-- ❌ ~7.5 GB GPU memory at query time
-- ❌ bge-large is English-only (multilingual would require BGE-M3)
+- ✅ Keeps top-tier `bge-large` + `SPLADE` + `bge-reranker-v2-m3` permanently resident in 4 GB VRAM with >1.1 GB headroom
+- ✅ Single `BF16` GPU execution eliminates CPU bottlenecks (`22.96 s` → `4.00 s`) and slow GTX 1650 `FP16` (`16.43 s` → `4.00 s`)
+- ✅ Single database (PostgreSQL 16 + `pgvector 0.8.6`) for relational + hybrid search
+- ❌ Requires CUDA PyTorch wheel (`cu130`) on Windows (default PyPI installs CPU-only PyTorch)
+- ❌ `~4.0 s` end-to-end query latency with `v2-m3`; if sub-second queries are desired later, swap `RERANKER_MODEL_NAME` in `.env` to a lighter model (`bge-reranker-base`)

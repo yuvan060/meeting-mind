@@ -12,14 +12,14 @@ A **Meeting Intelligence Platform** that ingests meeting summaries/transcripts (
 
 ```mermaid
 flowchart LR
-    AGENT["LLM Agent (Claude / Cursor)"] -->|"stdio (JSON-RPC)"| MCP["MCP Server Adapter"]
-    CLIENT["User / App / Future Webhook"] -->|"HTTP (JSON)"| API["REST API Adapter (FastAPI)"]
+    AGENT["LLM Agent (Claude / Cursor)"] -->|"stdio (JSON-RPC)"| MCP["Thin MCP Client (httpx)"]
+    MCP -->|"HTTP (JSON)"| API["FastAPI Server (Single ML + DB Host)"]
+    CLIENT["User / UI / Future Webhook"] -->|"HTTP (JSON)"| API
 
-    MCP --> CORE["Meeting Mind Core (Use Cases + Domain)"]
-    API --> CORE
+    API --> CORE["Meeting Mind Core (Use Cases + Domain)"]
 
-    CORE -->|"Contextual Framing (Ingestion Only)"| GEMINI["Google Gemini API"]
-    CORE -->|"Local Inference (GPU + CPU)"| ML["Local ML Models (BGE-Large + SPLADE + BGE-Reranker)"]
+    CORE -->|"Batched Framing (Ingestion Only)"| GEMINI["Google Gemini API"]
+    CORE -->|"Local Inference (Single Process)"| ML["Local ML Models (BGE-Large + SPLADE + Reranker)"]
     CORE -->|"SQL + Hybrid Vectors"| DB["PostgreSQL 16 + pgvector"]
 ```
 
@@ -27,12 +27,12 @@ flowchart LR
 
 | Component | Role | Runtime / Device |
 |---|---|---|
-| **FastAPI Server** | HTTP ingestion & search (`POST /meetings`, `POST /meetings/search`) | Local `uvicorn` (`127.0.0.1:8000`) |
-| **MCP Server** | Exposes `ingest_meeting` & `search_meetings` tools | Local `stdio` child process spawned by LLM client |
-| **Dense Embedder** | `BAAI/bge-large-en-v1.5` | **NVIDIA GTX 1650 GPU** (~2.5 GB of 4 GB VRAM) |
-| **Sparse Embedder** | `naver/splade-cocondenser-ensembledistil` | **CPU** (preserves GPU VRAM for dense model) |
-| **Cross-Encoder** | `BAAI/bge-reranker-v2-m3` | **CPU** (evaluates only top-K pairs) |
-| **Context Enricher** | Google Gemini API (with deterministic offline fallback) | Remote HTTPS at ingestion time only |
+| **FastAPI Server** | Single daemon hosting DB pool & ML models (`POST /meetings`, `POST /meetings/search`, CRUD) | Local `uvicorn` (`127.0.0.1:8000`) |
+| **MCP Server** | Lightweight `httpx` wrapper calling FastAPI (zero duplicate GPU memory) | Local `stdio` child process spawned by LLM client |
+| **Dense Embedder** | `BAAI/bge-large-en-v1.5` | **NVIDIA GTX 1650 GPU (`BF16`)** — `45.75 ms` query |
+| **Sparse Embedder** | `naver/splade-cocondenser-ensembledistil` | **NVIDIA GTX 1650 GPU (`BF16`)** — `13.98 ms` query |
+| **Cross-Encoder** | `BAAI/bge-reranker-v2-m3` (`bs=4`) | **NVIDIA GTX 1650 GPU (`BF16`)** — `4.00 s` for 20 × ~400-tok pairs (`2,095 MiB` total peak VRAM across all 3 co-resident models, `~1,169 MiB` free) |
+| **Context Enricher** | Batched Google Gemini API (`1` call/meeting + `ENABLE_CLOUD_ENRICHMENT` toggle + offline fallback) | Remote HTTPS at ingestion time only |
 | **Database** | PostgreSQL 16 + `pgvector v0.8.6` | Local Windows service (`localhost:5432`) |
 
 ---
@@ -48,7 +48,7 @@ flowchart LR
 | **Keyword Search** | PostgreSQL Full-Text (`english`) | Unlimited | Stemmed lexeme inverted index | `tsvector` + GIN index (`ts_rank_cd`) |
 | **Cross-Encoder Reranker** | `BAAI/bge-reranker-v2-m3` | **8,192 tokens** max (**1,024 tokens** recommended) | **1 scalar relevance logit** per `(query, chunk)` pair → Sigmoid $\to (0, 1)$ *(Note: cross-encoders do NOT output stored vector embeddings; internal hidden size is 1024, output head is 1 score)* | Not stored (computed live at query time) |
 
-> **Why Chunk Size Matters for `512` Tokens**: Because both `bge-large-en-v1.5` and `SPLADE` truncate inputs beyond `512` tokens (~2,000 English characters), chunks are kept well under that ceiling (~1,200–1,500 chars) *including* the prepended contextual framing prefix.
+> **Token Budgeting for the `512`-Token Ceiling**: Because both `bge-large-en-v1.5` and `SPLADE` truncate inputs beyond `512` WordPiece tokens, chunking uses the BERT WordPiece tokenizer directly (`max_chunk_tokens ≈ 380`), reserving `~100` tokens for the prepended contextual framing prefix so `context_prefix + content <= 512` tokens strictly.
 
 ---
 
@@ -56,12 +56,12 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    IN["1. Summary + Metadata\n(title, desc, tags, participants)"] --> VAL["2. Validate Input\n(Domain Invariants)"]
-    VAL --> CHUNK["3. Section-Aware Chunker\n+ Recursive Fallback\n(< 512 tokens/chunk)"]
-    CHUNK --> ENRICH["4. Context Enricher\n(Gemini 1-2 sentence prefix\nor metadata fallback)"]
-    ENRICH --> EMB_M["5a. Embed Meeting (Level 1)\ntitle + description\n-> 1024d Dense + 30522d Sparse"]
+    IN["1. Summary + Metadata\n(title, desc, tags, participants)"] --> VAL["2. Validate & Deduplicate\n(content_hash per user_id)"]
+    VAL --> CHUNK["3. Token-Budgeted Chunker\nSection-Aware + Recursive\n(<= 380 WordPiece tokens)"]
+    CHUNK --> ENRICH["4. Batched Context Enricher\n(1 Gemini JSON call/meeting\n<= 100 tokens, or local fallback)"]
+    ENRICH --> EMB_M["5a. Embed Meeting (Level 1)\ntitle + desc + tags + participants\n-> 1024d Dense + 30522d Sparse"]
     ENRICH --> EMB_C["5b. Embed Chunks (Level 2)\ncontext_prefix + content\n-> 1024d Dense + 30522d Sparse"]
-    EMB_M --> SAVE["6. Atomic Transaction\n(meetings + chunks tables)"]
+    EMB_M --> SAVE["6. Atomic Transaction\n(raw_content + vectors in Postgres)"]
     EMB_C --> SAVE
 ```
 
@@ -73,18 +73,18 @@ flowchart LR
 flowchart TD
     Q["1. User Query"] --> QEMB["2. Embed Query Once\n-> 1024d Dense (with BGE query prefix)\n-> 30522d Sparse (SPLADE)"]
 
-    QEMB --> L1["3a. Level-1 Search: meetings table\n(Dense + Sparse + tsvector)\n+ MaxP chunk aggregation\n-> Ranked Meeting IDs"]
-    QEMB --> L2["3b. Level-2 Search: chunks table\nSeparate ranked lists for:\nDense, Sparse (SPLADE), Keyword (tsvector)"]
+    QEMB --> L1["3a. Level-1 Search: meetings table\nMetadata 3-way RRF (Dense + Sparse + OR tsvector)\n-> Ranked Meeting IDs"]
+    QEMB --> L2["3b. Level-2 Search: chunks table\nSeparate ranked lists for:\nDense, Sparse (SPLADE), OR tsvector (section+content)"]
 
     L1 --> RRF["4. 4-Way RRF Score Fusion (Soft Boost)\nCombine chunk dense/sparse/keyword ranks\n+ inherited parent meeting rank"]
     L2 --> RRF
 
     RRF --> TOPK["5. Top-K Candidate Pool (e.g., K = 20)"]
-    TOPK --> RERANK["6. Cross-Encoder: bge-reranker-v2-m3\nScores each (query, context + content) pair -> 1 scalar logit -> sigmoid"]
+    TOPK --> RERANK["6. Cross-Encoder Reranker\nScores each (query, context + content) pair -> 1 scalar logit -> sigmoid"]
     RERANK --> OUT["7. Final Top-N Results (e.g., N = 5)"]
 ```
 
-*(Selected in [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): **1-Step Soft Boost via 4-Way RRF + `MaxP`** — avoids hard-cutoff recall loss while letting us benchmark against 2-Step Hard Filtering in our Evaluation TODO.)*
+*(Selected in [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): **1-Step Soft Boost via 4-Way RRF** with metadata-only Level-1 — avoids hard-cutoff recall loss and circular `MaxP` self-boosting, while benchmarking `MaxP` and 2-Step Hard Filtering in beta evaluation.)*
 
 ---
 
@@ -151,23 +151,23 @@ All technology and design decisions live in [`docs/decisions/`](./docs/decisions
 - [ADR-001](./docs/decisions/001-ingestion-method.md): Ingestion Method (REST API + MCP Tool)
 - [ADR-002](./docs/decisions/002-chunking-strategy.md): Chunking Strategy (Section-aware + Recursive + Contextual)
 - [ADR-003](./docs/decisions/003-multi-tenancy.md): Multi-Tenancy Strategy (Phased)
-- [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): Hierarchical Retrieval (1-Step Soft Boost via 4-Way RRF + MaxP)
+- [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): Hierarchical Retrieval (1-Step Soft Boost via 4-Way RRF)
 - [ADR-005](./docs/decisions/005-technology-stack.md): Technology Stack & 4 GB VRAM Budget
-- [ADR-006](./docs/decisions/006-framework-structure.md): Framework & Project Structure
+- [ADR-006](./docs/decisions/006-framework-structure.md): Clean/Hexagonal Architecture & Single-Daemon Topology
 
 ---
 
 ## 6. TODOs & Evaluation Roadmap
 
 - [ ] **Analyze & Benchmark Retrieval Quality (Replace Fixed Magic Numbers)**:
-  - Currently weights (`0.5 / 0.3 / 0.2`), boost (`0.25`), `candidate_k=20`, `top_k=5`, and chunk limits are hardcoded starting guesses.
+  - Currently RRF `k=60`, `branch_limit=60`, `candidate_k=20`, `top_k=5`, and token budgets (`380`/`100`) are starting defaults.
   - Build a labeled evaluation dataset (20–50 realistic queries + expected chunks) and measure **Recall@K**, **MRR**, and **NDCG@10** across:
     - **1-Step Soft Boost** vs **2-Step Hard Filter**
+    - **Metadata-Only Level-1** vs **`MaxP`** vs **`SumP`** meeting aggregation
     - **4-Way RRF** vs **Normalized Weighted Sum** vs **Multiplicative Boost**
-    - **`MaxP`** vs **`SumP`** meeting aggregation
     - **With vs Without `tsvector` keyword search** alongside SPLADE (testing acronyms, ticket IDs, exact names)
 - [ ] **Calculate ANN Recall for HNSW Indexes**:
   - Add HNSW indexes on `dense_vec` (`vector_cosine_ops`) and `sparse_vec` (`sparsevec_ip_ops`) in PostgreSQL.
-  - Benchmark **HNSW Recall@K** against exact brute-force search (`SET enable_indexscan = off`) while tuning `m`, `ef_construction`, and query-time `hnsw.ef_search`.
+  - Benchmark **HNSW Recall@K** against exact brute-force search (`SET enable_indexscan = off`) while tuning `m`, `ef_construction`, `hnsw.ef_search`, and `hnsw.iterative_scan` (`pgvector 0.8.6`).
 - [ ] **Raw Transcript Ingestion**: Add LLM topic-segmentation pre-pass before chunking raw speaker-turn transcripts.
-- [ ] **Multi-Tenancy Phase 2**: Add `users` table, JWT issuance/validation middleware, and strict `user_id` isolation.
+- [ ] **Multi-Tenancy Phase 2**: Add `users` table, JWT issuance/validation middleware, and strict `user_id` isolation (`DEFAULT_USER_ID` is already non-nullable in Phase 1).
