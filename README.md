@@ -161,8 +161,8 @@ All technology and design decisions live in [`docs/decisions/`](./docs/decisions
 ## 6. Evaluation Reports & Roadmap
 
 - [x] **Calculate ANN Recall for HNSW Indexes ([ADR-007](./docs/decisions/007-ann-hnsw-evaluation.md), [Full Benchmark Report](./docs/benchmarks/ann-recall-report.md))**:
-  - Benchmarked `1,750` GTX 1650 `BF16` chunks × `50` queries in isolated schema `ann_eval` across `(m, ef_construction) ∈ {(8,32), (16,64), (24,100), (32,128)}`, `ef_search ∈ {10..200}`, `K ∈ {5, 10, 20, 60}`, and filtered `hnsw.iterative_scan`.
-  - **Findings Applied**: Exact `Seq Scan` (`~7.6 ms` dense) beats forced HNSW (`~14.2 ms` dense) at small scale, so HNSW DDL stays deferred in `schema.sql` below ~5k–10k chunks with tuned `(m=16, ef_construction=64)`. Query transactions now enforce `HNSW_EF_SEARCH=80` (`>= branch_limit=60`), `HNSW_ITERATIVE_SCAN=relaxed_order` (recovering 5%-tenant filtered Recall@20 from `10.4%/9.3%` to `99.9%/100.0%`), and single-key inner CTEs (`dense_raw`/`sparse_raw`) preserving HNSW `Index Scan` eligibility.
+  - Benchmarked `1,750` GTX 1650 `BF16` chunks × `50` queries across `(m, ef_construction) ∈ {(8,32), (16,64), (24,100), (32,128)}`, `ef_search ∈ {10..200}`, `K ∈ {5, 10, 20, 60}`, and filtered `hnsw.iterative_scan`.
+  - **Key Results**: Exact `Seq Scan` (`~7.6 ms` dense) is faster than HNSW below ~5k–10k chunks, while `(m=16, ef_construction=64)`, `hnsw.ef_search = 80`, and `hnsw.iterative_scan = relaxed_order` achieve high recall (`0.966–1.000`) across unfiltered and filtered queries.
 - [ ] **Analyze & Benchmark RAG Retrieval Quality (Blueprint in [RAG Evaluation Guide](./docs/rag-evaluation-pipeline.md))**:
   - Currently RRF `k=60`, `branch_limit=60`, `candidate_k=20`, `top_k=5`, and token budgets (`380`/`100`) are starting defaults.
   - Build a labeled evaluation dataset (30–50 realistic queries + graded gold chunks) and measure **Recall@K**, **MRR**, and **NDCG@5** across:
