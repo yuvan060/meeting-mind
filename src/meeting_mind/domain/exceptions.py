@@ -20,6 +20,10 @@ class EmptyContentError(ValidationError):
     """Raised when meeting content yields no indexable chunks."""
 
 
+class DuplicateMeetingError(MeetingMindError):
+    """Raised by repository when concurrent insert hits unique (user_id, content_hash)."""
+
+
 class EnrichmentError(MeetingMindError):
     """Raised when contextual enrichment fails without fallback."""
 

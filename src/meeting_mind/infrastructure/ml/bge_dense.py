@@ -22,10 +22,12 @@ class BgeLargeDenseEmbedder(DenseEmbedder):
         model_name: str = "BAAI/bge-large-en-v1.5",
         device: str = "cuda",
         dtype_name: str = "bfloat16",
+        batch_size: int = 8,
     ) -> None:
         self._model_name = model_name
         self._device_name = device
         self._dtype_name = dtype_name
+        self._batch_size = max(1, batch_size)
         self._model: SentenceTransformer | None = None
         self._resolved_device: str | None = None
 
@@ -47,13 +49,16 @@ class BgeLargeDenseEmbedder(DenseEmbedder):
         try:
             model = self._ensure_loaded()
             with torch.inference_mode():
+                # convert_to_tensor=True avoids BFloat16->NumPy errors and exposes .float() ([CRITICAL-1])
                 embeddings = model.encode(
                     texts,
+                    batch_size=self._batch_size,
                     normalize_embeddings=True,
                     show_progress_bar=False,
+                    convert_to_tensor=True,
                     device=self._resolved_device,
                 )
-            return embeddings.float().tolist()
+            return embeddings.detach().cpu().float().tolist()
         except EmbeddingError:
             raise
         except Exception as exc:
@@ -68,9 +73,10 @@ class BgeLargeDenseEmbedder(DenseEmbedder):
                     prefixed,
                     normalize_embeddings=True,
                     show_progress_bar=False,
+                    convert_to_tensor=True,
                     device=self._resolved_device,
                 )
-            return embedding.float().tolist()
+            return embedding.detach().cpu().float().tolist()
         except EmbeddingError:
             raise
         except Exception as exc:

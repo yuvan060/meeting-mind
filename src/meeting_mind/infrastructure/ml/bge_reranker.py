@@ -28,7 +28,7 @@ class BgeCrossEncoderReranker(Reranker):
         self._model_name = model_name
         self._device_name = device
         self._dtype_name = dtype_name
-        self._batch_size = batch_size
+        self._batch_size = max(1, batch_size)
         self._max_length = max_length
         self._tokenizer = None
         self._model = None
@@ -67,10 +67,18 @@ class BgeCrossEncoderReranker(Reranker):
                 ).to(self._resolved_device)
 
                 with torch.inference_mode():
-                    logits = self._model(**inputs, return_dict=True).logits.view(-1).float()
-                    probs = torch.sigmoid(logits)
+                    logits = self._model(**inputs, return_dict=True).logits
+                    if logits.ndim == 2 and logits.shape[1] == 1:
+                        logits_1d = logits.squeeze(1)
+                    elif logits.ndim == 1:
+                        logits_1d = logits
+                    else:
+                        raise EmbeddingError(
+                            f"Expected single-logit cross-encoder output, got shape {tuple(logits.shape)}."
+                        )
+                    probs = torch.sigmoid(logits_1d.float()).detach().cpu().tolist()
 
-                all_scores.extend(round(float(p.item()), 6) for p in probs)
+                all_scores.extend(round(float(p), 6) for p in probs)
 
             return all_scores
         except EmbeddingError:

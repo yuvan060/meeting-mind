@@ -3,9 +3,9 @@ PostgreSQL + pgvector Repository Adapter (ADR-003, ADR-004, ADR-005).
 
 Implements:
 - Atomic transactional writes (meetings + 3NF participants + chunks)
-- Idempotent deduplication via (user_id, content_hash)
-- Tenant-isolated CRUD (get, list, delete)
-- Single-roundtrip 3-CTE search returning per-signal ranks (Dense + Sparse + OR Keyword)
+- Concurrency-safe idempotent deduplication via (user_id, content_hash)
+- Tenant-isolated CRUD (get, list, delete, count_chunks)
+- Index-eligible 3-CTE search (Dense + non-zero Sparse + OR Keyword)
 """
 
 from collections import defaultdict
@@ -26,7 +26,7 @@ from meeting_mind.domain.entities import (
     SearchFilter,
     SparseVector,
 )
-from meeting_mind.domain.exceptions import StorageError
+from meeting_mind.domain.exceptions import DuplicateMeetingError, StorageError
 from meeting_mind.domain.ports.repository import MeetingRepository
 from meeting_mind.infrastructure.persistence.postgres.pool import PostgresPool
 from meeting_mind.infrastructure.persistence.postgres.sparse_codec import to_pgvector_sparse
@@ -45,9 +45,9 @@ class PostgresMeetingRepository(MeetingRepository):
         filters: Optional[SearchFilter],
         params: Dict[str, Any],
         alias: str = "m",
-    ) -> str:
+    ) -> Tuple[str, bool]:
         if filters is None:
-            return ""
+            return "", False
 
         clauses: List[str] = []
         if filters.platform:
@@ -63,17 +63,17 @@ class PostgresMeetingRepository(MeetingRepository):
             params["filter_tags"] = list(filters.tags)
             clauses.append(f"AND {alias}.tags && %(filter_tags)s::text[]")
         if filters.participants:
-            params["filter_participants"] = [p.strip().lower() for p in filters.participants if p.strip()]
-            if params["filter_participants"]:
-                clauses.append(
-                    f"AND EXISTS ("
-                    f"SELECT 1 FROM meeting_participants mp "
-                    f"JOIN participants p ON mp.participant_id = p.participant_id "
-                    f"WHERE mp.meeting_id = {alias}.meeting_id "
-                    f"AND lower(p.name) = ANY(%(filter_participants)s::text[])"
-                    f")"
-                )
-        return "\n          ".join(clauses)
+            params["filter_participants"] = [p.lower() for p in filters.participants]
+            clauses.append(
+                f"AND EXISTS ("
+                f"SELECT 1 FROM meeting_participants mp "
+                f"JOIN participants p ON mp.participant_id = p.participant_id "
+                f"WHERE mp.meeting_id = {alias}.meeting_id "
+                f"AND p.owner_user_id = %(user_id)s "
+                f"AND lower(p.name) = ANY(%(filter_participants)s::text[])"
+                f")"
+            )
+        return "\n          ".join(clauses), bool(clauses)
 
     async def _load_participants(
         self,
@@ -147,6 +147,17 @@ class PostgresMeetingRepository(MeetingRepository):
                 return self._row_to_meeting(row, pmap.get(row["meeting_id"], ()))
         except Exception as exc:
             raise StorageError(f"Failed checking content hash: {exc}") from exc
+
+    async def count_chunks(self, user_id: UUID, meeting_id: UUID) -> int:
+        sql = "SELECT COUNT(*) AS cnt FROM chunks WHERE user_id = %s AND meeting_id = %s;"
+        try:
+            async with self._pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(sql, (user_id, meeting_id))
+                    row = await cur.fetchone()
+                    return int(row["cnt"]) if row else 0
+        except Exception as exc:
+            raise StorageError(f"Failed counting chunks for meeting {meeting_id}: {exc}") from exc
 
     async def save_meeting(
         self,
@@ -240,6 +251,14 @@ class PostgresMeetingRepository(MeetingRepository):
                                 for ic in indexed_chunks
                             ]
                             await cur.executemany(insert_chunk_sql, chunk_rows)
+        except psycopg.errors.UniqueViolation as exc:
+            # Handle race condition on (user_id, content_hash) idempotently ([HIGH-6])
+            constraint = getattr(getattr(exc, "diag", None), "constraint_name", "") or ""
+            if "content_hash" in constraint or "meetings_user_id_content_hash_key" in str(exc):
+                raise DuplicateMeetingError(
+                    f"Duplicate meeting for content_hash={m.content_hash}"
+                ) from exc
+            raise StorageError(f"Unique constraint violation saving meeting '{m.title}': {exc}") from exc
         except Exception as exc:
             raise StorageError(f"Failed saving meeting '{m.title}': {exc}") from exc
 
@@ -315,43 +334,53 @@ class PostgresMeetingRepository(MeetingRepository):
             "query_text": query_text,
             "dense_vec": list(dense_vector),
             "sparse_vec": to_pgvector_sparse(sparse_vector),
+            "has_sparse": bool(sparse_vector.weights),
             "branch_limit": branch_limit,
         }
-        filter_sql = self._build_meeting_filters(filters, params, alias="m")
+        filter_sql, _ = self._build_meeting_filters(filters, params, alias="m")
 
+        # Each branch scans meetings directly (no multi-referenced materialized CTE) so GIN/HNSW stay eligible ([HIGH-7])
         sql = f"""
             WITH q AS (
                 SELECT NULLIF(replace(plainto_tsquery('english', %(query_text)s)::text, ' & ', ' | '), '')::tsquery AS tsq
             ),
-            filtered_meetings AS (
-                SELECT m.meeting_id, m.title, m.meeting_date, m.platform,
-                       m.dense_vec, m.sparse_vec, m.metadata_tsv
+            dense_hits AS (
+                SELECT m.meeting_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY m.dense_vec <=> %(dense_vec)s::vector ASC, m.meeting_id ASC
+                       ) AS dense_rank
                 FROM meetings m
                 WHERE m.user_id = %(user_id)s
+                  AND m.dense_vec IS NOT NULL
                   {filter_sql}
-            ),
-            dense_hits AS (
-                SELECT meeting_id,
-                       ROW_NUMBER() OVER (ORDER BY dense_vec <=> %(dense_vec)s::vector ASC) AS dense_rank
-                FROM filtered_meetings
-                WHERE dense_vec IS NOT NULL
-                ORDER BY dense_vec <=> %(dense_vec)s::vector ASC
+                ORDER BY m.dense_vec <=> %(dense_vec)s::vector ASC, m.meeting_id ASC
                 LIMIT %(branch_limit)s
             ),
             sparse_hits AS (
-                SELECT meeting_id,
-                       ROW_NUMBER() OVER (ORDER BY sparse_vec <#> %(sparse_vec)s::sparsevec ASC) AS sparse_rank
-                FROM filtered_meetings
-                WHERE sparse_vec IS NOT NULL
-                ORDER BY sparse_vec <#> %(sparse_vec)s::sparsevec ASC
+                SELECT m.meeting_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY m.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, m.meeting_id ASC
+                       ) AS sparse_rank
+                FROM meetings m
+                WHERE %(has_sparse)s
+                  AND m.user_id = %(user_id)s
+                  AND m.sparse_vec IS NOT NULL
+                  AND (m.sparse_vec <#> %(sparse_vec)s::sparsevec) < 0
+                  {filter_sql}
+                ORDER BY m.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, m.meeting_id ASC
                 LIMIT %(branch_limit)s
             ),
             keyword_hits AS (
-                SELECT fm.meeting_id,
-                       ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fm.metadata_tsv, q.tsq, 32) DESC) AS keyword_rank
-                FROM filtered_meetings fm, q
-                WHERE q.tsq IS NOT NULL AND fm.metadata_tsv @@ q.tsq
-                ORDER BY ts_rank_cd(fm.metadata_tsv, q.tsq, 32) DESC
+                SELECT m.meeting_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY ts_rank_cd(m.metadata_tsv, q.tsq, 32) DESC, m.meeting_id ASC
+                       ) AS keyword_rank
+                FROM meetings m, q
+                WHERE q.tsq IS NOT NULL
+                  AND m.user_id = %(user_id)s
+                  AND m.metadata_tsv @@ q.tsq
+                  {filter_sql}
+                ORDER BY ts_rank_cd(m.metadata_tsv, q.tsq, 32) DESC, m.meeting_id ASC
                 LIMIT %(branch_limit)s
             ),
             unioned_ids AS (
@@ -361,10 +390,10 @@ class PostgresMeetingRepository(MeetingRepository):
                 UNION
                 SELECT meeting_id FROM keyword_hits
             )
-            SELECT fm.meeting_id, fm.title, fm.meeting_date, fm.platform,
+            SELECT m.meeting_id, m.title, m.meeting_date, m.platform,
                    d.dense_rank, s.sparse_rank, k.keyword_rank
             FROM unioned_ids u
-            JOIN filtered_meetings fm ON u.meeting_id = fm.meeting_id
+            JOIN meetings m ON u.meeting_id = m.meeting_id
             LEFT JOIN dense_hits d ON u.meeting_id = d.meeting_id
             LEFT JOIN sparse_hits s ON u.meeting_id = s.meeting_id
             LEFT JOIN keyword_hits k ON u.meeting_id = k.meeting_id;
@@ -404,46 +433,58 @@ class PostgresMeetingRepository(MeetingRepository):
             "query_text": query_text,
             "dense_vec": list(dense_vector),
             "sparse_vec": to_pgvector_sparse(sparse_vector),
+            "has_sparse": bool(sparse_vector.weights),
             "branch_limit": branch_limit,
         }
-        filter_sql = self._build_meeting_filters(filters, params, alias="m")
+        filter_sql, has_meeting_filters = self._build_meeting_filters(filters, params, alias="m")
+        meeting_join = "JOIN meetings m ON c.meeting_id = m.meeting_id" if has_meeting_filters else ""
 
+        # Direct branch queries over `chunks` preserve GIN & future HNSW index eligibility ([HIGH-7])
         sql = f"""
             WITH q AS (
                 SELECT NULLIF(replace(plainto_tsquery('english', %(query_text)s)::text, ' & ', ' | '), '')::tsquery AS tsq
             ),
-            filtered_chunks AS (
-                SELECT c.chunk_id, c.meeting_id, c.user_id, c.section_title, c.content,
-                       c.context_prefix, c.enrichment_mode, c.chunk_index, c.created_at,
-                       c.dense_vec, c.sparse_vec, c.content_tsv,
-                       m.title AS meeting_title, m.meeting_date, m.platform
-                FROM chunks c
-                JOIN meetings m ON c.meeting_id = m.meeting_id
-                WHERE c.user_id = %(user_id)s
-                  {filter_sql}
-            ),
             dense_hits AS (
-                SELECT chunk_id,
-                       ROW_NUMBER() OVER (ORDER BY dense_vec <=> %(dense_vec)s::vector ASC) AS dense_rank
-                FROM filtered_chunks
-                WHERE dense_vec IS NOT NULL
-                ORDER BY dense_vec <=> %(dense_vec)s::vector ASC
+                SELECT c.chunk_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY c.dense_vec <=> %(dense_vec)s::vector ASC, c.chunk_id ASC
+                       ) AS dense_rank
+                FROM chunks c
+                {meeting_join}
+                WHERE c.user_id = %(user_id)s
+                  AND c.dense_vec IS NOT NULL
+                  {filter_sql}
+                ORDER BY c.dense_vec <=> %(dense_vec)s::vector ASC, c.chunk_id ASC
                 LIMIT %(branch_limit)s
             ),
             sparse_hits AS (
-                SELECT chunk_id,
-                       ROW_NUMBER() OVER (ORDER BY sparse_vec <#> %(sparse_vec)s::sparsevec ASC) AS sparse_rank
-                FROM filtered_chunks
-                WHERE sparse_vec IS NOT NULL
-                ORDER BY sparse_vec <#> %(sparse_vec)s::sparsevec ASC
+                SELECT c.chunk_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY c.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, c.chunk_id ASC
+                       ) AS sparse_rank
+                FROM chunks c
+                {meeting_join}
+                WHERE %(has_sparse)s
+                  AND c.user_id = %(user_id)s
+                  AND c.sparse_vec IS NOT NULL
+                  AND (c.sparse_vec <#> %(sparse_vec)s::sparsevec) < 0
+                  {filter_sql}
+                ORDER BY c.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, c.chunk_id ASC
                 LIMIT %(branch_limit)s
             ),
             keyword_hits AS (
-                SELECT fc.chunk_id,
-                       ROW_NUMBER() OVER (ORDER BY ts_rank_cd(fc.content_tsv, q.tsq, 32) DESC) AS keyword_rank
-                FROM filtered_chunks fc, q
-                WHERE q.tsq IS NOT NULL AND fc.content_tsv @@ q.tsq
-                ORDER BY ts_rank_cd(fc.content_tsv, q.tsq, 32) DESC
+                SELECT c.chunk_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY ts_rank_cd(c.content_tsv, q.tsq, 32) DESC, c.chunk_id ASC
+                       ) AS keyword_rank
+                FROM chunks c
+                {meeting_join}
+                CROSS JOIN q
+                WHERE q.tsq IS NOT NULL
+                  AND c.user_id = %(user_id)s
+                  AND c.content_tsv @@ q.tsq
+                  {filter_sql}
+                ORDER BY ts_rank_cd(c.content_tsv, q.tsq, 32) DESC, c.chunk_id ASC
                 LIMIT %(branch_limit)s
             ),
             unioned_ids AS (
@@ -453,12 +494,13 @@ class PostgresMeetingRepository(MeetingRepository):
                 UNION
                 SELECT chunk_id FROM keyword_hits
             )
-            SELECT fc.chunk_id, fc.meeting_id, fc.user_id, fc.section_title, fc.content,
-                   fc.context_prefix, fc.enrichment_mode, fc.chunk_index, fc.created_at,
-                   fc.meeting_title, fc.meeting_date, fc.platform,
+            SELECT c.chunk_id, c.meeting_id, c.user_id, c.section_title, c.content,
+                   c.context_prefix, c.enrichment_mode, c.chunk_index, c.created_at,
+                   m.title AS meeting_title, m.meeting_date, m.platform,
                    d.dense_rank, s.sparse_rank, k.keyword_rank
             FROM unioned_ids u
-            JOIN filtered_chunks fc ON u.chunk_id = fc.chunk_id
+            JOIN chunks c ON u.chunk_id = c.chunk_id
+            JOIN meetings m ON c.meeting_id = m.meeting_id
             LEFT JOIN dense_hits d ON u.chunk_id = d.chunk_id
             LEFT JOIN sparse_hits s ON u.chunk_id = s.chunk_id
             LEFT JOIN keyword_hits k ON u.chunk_id = k.chunk_id;

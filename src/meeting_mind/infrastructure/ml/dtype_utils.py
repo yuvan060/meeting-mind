@@ -17,10 +17,10 @@ _DTYPE_MAP = {
 def resolve_device_and_dtype(device: str, dtype_name: str) -> tuple[str, torch.dtype]:
     """
     Validate CUDA availability loudly when requested and map dtype string to torch.dtype.
-    Never silently degrades to CPU if CUDA is explicitly requested ([LOW-3]).
+    Never silently degrades to CPU if CUDA is explicitly requested ([LOW-3], [LOW-23]).
     """
     clean_device = device.strip().lower()
-    if clean_device == "cuda" and not torch.cuda.is_available():
+    if clean_device.startswith("cuda") and not torch.cuda.is_available():
         raise EmbeddingError(
             "CUDA device requested but torch.cuda.is_available() is False. "
             "Verify NVIDIA drivers and install CUDA-enabled PyTorch (cu130)."
@@ -32,7 +32,6 @@ def resolve_device_and_dtype(device: str, dtype_name: str) -> tuple[str, torch.d
 
     dtype = _DTYPE_MAP[clean_dtype_name]
     if clean_device == "cpu" and dtype in (torch.float16, torch.bfloat16):
-        # CPU PyTorch execution expects float32 for stable inference
         dtype = torch.float32
 
     return clean_device, dtype

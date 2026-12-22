@@ -31,12 +31,19 @@ class MeetingRepository(ABC):
         """Return an existing Meeting matching `(user_id, content_hash)` for idempotency."""
 
     @abstractmethod
+    async def count_chunks(self, user_id: UUID, meeting_id: UUID) -> int:
+        """Return the number of stored chunks for a meeting owned by `user_id`."""
+
+    @abstractmethod
     async def save_meeting(
         self,
         indexed_meeting: IndexedMeeting,
         indexed_chunks: List[IndexedChunk],
     ) -> None:
-        """Atomically persist a meeting, normalized participants, and indexed chunks."""
+        """
+        Atomically persist a meeting, normalized participants, and indexed chunks.
+        Raises DuplicateMeetingError if `(user_id, content_hash)` already exists.
+        """
 
     @abstractmethod
     async def get_meeting(

@@ -1,7 +1,7 @@
 """Application Settings loaded from .env (Infrastructure boundary)."""
 
+from typing import List, Optional
 from uuid import UUID
-from typing import Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     SPARSE_DEVICE: str = "cuda"
     RERANKER_DEVICE: str = "cuda"
     TORCH_DTYPE: str = "bfloat16"
+    DENSE_BATCH_SIZE: int = 8
     RERANKER_BATCH_SIZE: int = 4
 
     # WordPiece Token Budgets (leaving room for [CLS]/[SEP] inside 512 ceiling)
@@ -33,9 +34,10 @@ class Settings(BaseSettings):
     MAX_PREFIX_TOKENS: int = 100
     MAX_EMBED_TOKENS: int = 510
 
-    # FastAPI Server & Thin MCP Client
+    # FastAPI Server, CORS & Thin MCP Client
     HOST: str = "127.0.0.1"
     PORT: int = 8000
+    CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     MCP_API_BASE_URL: str = "http://127.0.0.1:8000"
 
     model_config = SettingsConfigDict(

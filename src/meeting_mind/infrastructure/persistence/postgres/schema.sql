@@ -1,8 +1,8 @@
 -- Meeting Mind PostgreSQL Schema (ADR-003, ADR-004, ADR-005)
 -- Normalized participants (3NF), idempotent content_hash, non-nullable user_id,
 -- hybrid dense (1024-d) + sparse (30522-d) + full-text tsvector search.
+-- Note: HNSW vector indexes are deferred to our Evaluation Benchmark TODO.
 
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "vector";
 
 -- Level 1: Meetings
@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS meetings (
 
 CREATE INDEX IF NOT EXISTS idx_meetings_user_date ON meetings (user_id, meeting_date DESC);
 CREATE INDEX IF NOT EXISTS idx_meetings_tsv ON meetings USING gin(metadata_tsv);
+CREATE INDEX IF NOT EXISTS idx_meetings_tags ON meetings USING gin(tags);
 
 -- Normalized Participants (scoped per workspace user; Phase 2 supports linked_user_id)
 CREATE TABLE IF NOT EXISTS participants (

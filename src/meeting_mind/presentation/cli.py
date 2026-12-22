@@ -6,19 +6,29 @@ from pathlib import Path
 import sys
 
 import psycopg
+from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 import uvicorn
 
 from meeting_mind.infrastructure.config import Settings
 
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+def _run_async_selector(coro) -> None:
+    """
+    Execute an async coroutine using SelectorEventLoop on Windows ([HIGH-4]).
+    Bypasses Uvicorn >= 0.36.0's ProactorEventLoop factory default so psycopg async works cleanly.
+    """
+    if sys.platform == "win32":
+        asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(coro)
 
 
 async def init_db(reset: bool = False) -> None:
     settings = Settings()
     params = conninfo_to_dict(settings.DATABASE_URL)
-    dbname = params.get("dbname", "meeting_mind")
+    dbname = str(params.get("dbname") or "meeting_mind")
+    params.setdefault("dbname", dbname)
 
     default_params = dict(params)
     default_params["dbname"] = "postgres"
@@ -28,7 +38,7 @@ async def init_db(reset: bool = False) -> None:
             await cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
             if not await cur.fetchone():
                 print(f"Creating database '{dbname}'...")
-                await cur.execute(f"CREATE DATABASE {dbname};")
+                await cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
 
     schema_path = (
         Path(__file__).resolve().parent.parent
@@ -67,17 +77,18 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "init-db":
-        asyncio.run(init_db(reset=args.reset))
+        _run_async_selector(init_db(reset=args.reset))
     elif args.command == "serve":
         print(f"Starting Meeting Mind API on http://{args.host}:{args.port} ...")
-        # loop="asyncio" respects WindowsSelectorEventLoopPolicy for psycopg async
-        uvicorn.run(
-            "meeting_mind.presentation.api.app:app",
+        config = uvicorn.Config(
+            "meeting_mind.presentation.api.app:create_app",
+            factory=True,
             host=args.host,
             port=args.port,
             reload=False,
-            loop="asyncio",
         )
+        server = uvicorn.Server(config)
+        _run_async_selector(server.serve())
     elif args.command == "mcp":
         from meeting_mind.presentation.mcp.server import main as mcp_main
 

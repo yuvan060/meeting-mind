@@ -30,10 +30,10 @@ def create_app(container: Optional[AppContainer] = None) -> FastAPI:
 
     fastapi_app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=active_container.settings.CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     register_exception_handlers(fastapi_app)
@@ -45,6 +45,3 @@ def create_app(container: Optional[AppContainer] = None) -> FastAPI:
         return {"status": "ok", "service": "meeting-mind"}
 
     return fastapi_app
-
-
-app = create_app()

@@ -1,15 +1,13 @@
 """Token Counting Port for Enforcing Model Sequence Ceilings (<= 512 Tokens)."""
 
 from abc import ABC, abstractmethod
+from typing import List
 
 
 class TokenCounter(ABC):
     """
-    Contract for measuring and truncating text against the embedding model's tokenizer.
-
-    Why a Port?
-    Allows chunking & use cases to enforce the 512-token WordPiece budget without
-    directly importing `transformers.AutoTokenizer` in domain or application layers.
+    Contract for measuring, truncating, and cleanly slicing text against the embedding
+    model's tokenizer without importing `transformers` in domain or application layers.
     """
 
     @abstractmethod
@@ -19,3 +17,10 @@ class TokenCounter(ABC):
     @abstractmethod
     def truncate(self, text: str, max_tokens: int) -> str:
         """Truncate text cleanly to at most `max_tokens` tokens."""
+
+    @abstractmethod
+    def split_by_tokens(self, text: str, max_tokens: int) -> List[str]:
+        """
+        Split unbreakable text into exact non-empty substrings from `text`,
+        each having `count_tokens(piece) <= max_tokens`, without WordPiece decode corruption.
+        """

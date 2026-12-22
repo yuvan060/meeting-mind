@@ -19,6 +19,13 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def ensure_utc(dt: datetime) -> datetime:
+    """Normalize naive datetimes to UTC and preserve timezone-aware datetimes."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def compute_content_hash(title: str, raw_content: str) -> str:
     """Compute a deterministic SHA-256 hash for meeting idempotency per user."""
     normalized = f"{title.strip()}\n{raw_content.strip()}"
@@ -103,6 +110,10 @@ class Meeting:
 
         object.__setattr__(self, "title", clean_title)
         object.__setattr__(self, "raw_content", clean_content)
+        object.__setattr__(self, "platform", self.platform.strip().lower() or "unknown")
+        object.__setattr__(self, "meeting_date", ensure_utc(self.meeting_date))
+        object.__setattr__(self, "created_at", ensure_utc(self.created_at))
+
         if not self.content_hash.strip():
             object.__setattr__(
                 self,
@@ -112,6 +123,19 @@ class Meeting:
         if self.description is not None:
             clean_desc = self.description.strip()
             object.__setattr__(self, "description", clean_desc or None)
+
+        # Deduplicate participants case-insensitively while preserving order and non-null email
+        deduped_participants: Dict[str, Participant] = {}
+        for p in self.participants:
+            key = p.name.lower()
+            existing = deduped_participants.get(key)
+            if existing is None or (existing.email is None and p.email is not None):
+                deduped_participants[key] = p
+        object.__setattr__(self, "participants", tuple(deduped_participants.values()))
+
+        # Deduplicate tags preserving order
+        seen_tags = dict.fromkeys(t.strip() for t in self.tags if t.strip())
+        object.__setattr__(self, "tags", tuple(seen_tags.keys()))
 
     def summary_text_for_embedding(self) -> str:
         """
@@ -176,6 +200,7 @@ class MeetingChunk:
                 f"enrichment_mode must be 'gemini' or 'fallback', got '{self.enrichment_mode}'."
             )
         object.__setattr__(self, "content", clean_content)
+        object.__setattr__(self, "created_at", ensure_utc(self.created_at))
 
     def with_enrichment(self, prefix: str, mode: str) -> "MeetingChunk":
         """Return an immutable copy enriched with a contextual prefix and provenance mode."""
@@ -225,6 +250,25 @@ class SearchFilter:
     date_to: Optional[datetime] = None
     participants: Tuple[str, ...] = ()
     tags: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.platform is not None:
+            clean_platform = self.platform.strip().lower()
+            object.__setattr__(self, "platform", clean_platform or None)
+
+        norm_from = ensure_utc(self.date_from) if self.date_from is not None else None
+        norm_to = ensure_utc(self.date_to) if self.date_to is not None else None
+        if norm_from is not None and norm_to is not None and norm_from > norm_to:
+            raise ValueError("SearchFilter date_from cannot be after date_to.")
+        object.__setattr__(self, "date_from", norm_from)
+        object.__setattr__(self, "date_to", norm_to)
+
+        clean_participants = tuple(
+            dict.fromkeys(p.strip() for p in self.participants if p.strip())
+        )
+        clean_tags = tuple(dict.fromkeys(t.strip() for t in self.tags if t.strip()))
+        object.__setattr__(self, "participants", clean_participants)
+        object.__setattr__(self, "tags", clean_tags)
 
 
 @dataclass(frozen=True)

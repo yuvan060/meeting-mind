@@ -2,18 +2,17 @@
 
 import asyncio
 from collections import Counter
-from typing import Callable, Dict, List, Optional, TypeVar
+from typing import Dict, List, Optional
 from uuid import UUID
 
 from meeting_mind.application.dto import SearchMeetingsInput, SearchMeetingsOutput
+from meeting_mind.application.use_cases._gpu import GpuExecutor
 from meeting_mind.domain.entities import SearchResult
-from meeting_mind.domain.exceptions import ValidationError
+from meeting_mind.domain.exceptions import EmbeddingError, ValidationError
 from meeting_mind.domain.ports.embedder import DenseEmbedder, SparseEmbedder
 from meeting_mind.domain.ports.fusion import ScoreFusionStrategy
 from meeting_mind.domain.ports.repository import MeetingRepository
 from meeting_mind.domain.ports.reranker import Reranker
-
-T = TypeVar("T")
 
 
 class SearchMeetingsUseCase:
@@ -36,11 +35,7 @@ class SearchMeetingsUseCase:
         self._repository = repository
         self._fusion = fusion
         self._reranker = reranker
-        self._gpu_semaphore = gpu_semaphore or asyncio.Semaphore(1)
-
-    async def _run_gpu(self, fn: Callable[..., T], *args: object) -> T:
-        async with self._gpu_semaphore:
-            return await asyncio.to_thread(fn, *args)
+        self._gpu = GpuExecutor(gpu_semaphore)
 
     async def execute(self, cmd: SearchMeetingsInput) -> SearchMeetingsOutput:
         query = cmd.query.strip()
@@ -54,8 +49,8 @@ class SearchMeetingsUseCase:
             raise ValidationError("max_chunks_per_meeting must be positive when set.")
 
         # Embed query once and reuse across Level-1 & Level-2 retrieval
-        query_dense = await self._run_gpu(self._dense_embedder.embed_query, query)
-        query_sparse = await self._run_gpu(self._sparse_embedder.embed_query, query)
+        query_dense = await self._gpu.run(self._dense_embedder.embed_query, query)
+        query_sparse = await self._gpu.run(self._sparse_embedder.embed_query, query)
 
         meeting_hits, chunk_hits = await asyncio.gather(
             self._repository.search_meetings(
@@ -83,7 +78,11 @@ class SearchMeetingsUseCase:
         top_candidates = fused_chunks[: cmd.candidate_k]
 
         candidate_texts = [fc.hit.chunk.full_text_for_embedding() for fc in top_candidates]
-        rerank_scores = await self._run_gpu(self._reranker.rerank, query, candidate_texts)
+        rerank_scores = await self._gpu.run(self._reranker.rerank, query, candidate_texts)
+        if len(rerank_scores) != len(top_candidates):
+            raise EmbeddingError(
+                f"Reranker score count mismatch: expected {len(top_candidates)}, got {len(rerank_scores)}."
+            )
 
         scored_results: List[SearchResult] = []
         for fc, score in zip(top_candidates, rerank_scores):

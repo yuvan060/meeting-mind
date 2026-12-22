@@ -1,6 +1,7 @@
 """Unit tests for 4-Way Reciprocal Rank Fusion (ADR-004)."""
 
 from datetime import datetime, timezone
+import pytest
 from uuid import uuid4
 
 from meeting_mind.application.services.fusion import FourWayRRFFusion
@@ -9,6 +10,30 @@ from meeting_mind.domain.entities import (
     MeetingChunk,
     MeetingSignalHit,
 )
+
+
+def test_four_way_rrf_handles_empty_and_none_ranks_and_invalid_k():
+    with pytest.raises(ValueError):
+        FourWayRRFFusion(rrf_k=0)
+
+    fusion = FourWayRRFFusion(rrf_k=60)
+    assert fusion.fuse([], []) == []
+
+    uid, mid = uuid4(), uuid4()
+    now = datetime.now(timezone.utc)
+    c_only_keyword = ChunkSignalHit(
+        chunk=MeetingChunk(meeting_id=mid, user_id=uid, content="PROJ-4821", chunk_index=0),
+        meeting_title="Standup",
+        meeting_date=now,
+        platform="zoom",
+        dense_rank=None,
+        sparse_rank=None,
+        keyword_rank=1,
+    )
+    fused = fusion.fuse([c_only_keyword], [])
+    assert len(fused) == 1
+    assert fused[0].parent_meeting_rank is None
+    assert fused[0].rrf_score == round(0.7 / 61, 8)
 
 
 def test_four_way_rrf_boosts_matching_meeting_chunks_without_coattail_takeover():

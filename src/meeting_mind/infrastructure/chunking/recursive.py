@@ -1,9 +1,11 @@
-"""Token-Budgeted Recursive Text Splitter (ADR-002 + [HIGH-4])."""
+"""Token-Budgeted Recursive Text Splitter (ADR-002 + [CRITICAL-2])."""
 
 import re
-from typing import List
+from typing import List, Tuple
 
 from meeting_mind.domain.ports.token_counter import TokenCounter
+
+_SENTENCE_SEPS = {". ", "? ", "! "}
 
 
 class TokenBudgetedRecursiveSplitter:
@@ -21,7 +23,15 @@ class TokenBudgetedRecursiveSplitter:
             raise ValueError("max_tokens must be positive.")
         self._token_counter = token_counter
         self._max_tokens = max_tokens
-        self._separators = ["\n\n", "\n", ". ", "? ", "! ", " ", ""]
+        # (split_separator, join_separator) pairs avoid doubling sentence punctuation ([CRITICAL-2])
+        self._separators: List[Tuple[str, str]] = [
+            ("\n\n", "\n\n"),
+            ("\n", "\n"),
+            (". ", " "),
+            ("? ", " "),
+            ("! ", " "),
+            (" ", " "),
+        ]
 
     def split_text(self, text: str) -> List[str]:
         cleaned = text.strip()
@@ -30,9 +40,7 @@ class TokenBudgetedRecursiveSplitter:
         return self._split(cleaned, self._separators)
 
     def _split_piece_list(self, text: str, sep: str) -> List[str]:
-        if sep == "":
-            return list(text)
-        if sep in (". ", "? ", "! "):
+        if sep in _SENTENCE_SEPS:
             # Keep sentence punctuation attached to the preceding sentence
             raw_parts = re.split(f"({re.escape(sep)})", text)
             pieces: List[str] = []
@@ -43,27 +51,17 @@ class TokenBudgetedRecursiveSplitter:
             return pieces
         return text.split(sep)
 
-    def _split(self, text: str, separators: List[str]) -> List[str]:
+    def _split(self, text: str, separators: List[Tuple[str, str]]) -> List[str]:
         if self._token_counter.count_tokens(text) <= self._max_tokens:
             return [text]
 
         if not separators:
-            # Last resort: hard token-window truncation loop (never loses text)
-            chunks: List[str] = []
-            remaining = text
-            while remaining:
-                head = self._token_counter.truncate(remaining, self._max_tokens)
-                if not head:
-                    break
-                chunks.append(head)
-                if len(head) >= len(remaining):
-                    break
-                remaining = remaining[len(head) :].strip()
-            return chunks
+            # Exact offset-preserving token window split (no decoded-WordPiece corruption)
+            return self._token_counter.split_by_tokens(text, self._max_tokens)
 
-        sep = separators[0]
+        split_sep, join_sep = separators[0]
         next_seps = separators[1:]
-        pieces = self._split_piece_list(text, sep)
+        pieces = self._split_piece_list(text, split_sep)
 
         chunks: List[str] = []
         current_parts: List[str] = []
@@ -75,24 +73,24 @@ class TokenBudgetedRecursiveSplitter:
 
             if self._token_counter.count_tokens(piece_clean) > self._max_tokens:
                 if current_parts:
-                    merged = sep.join(current_parts).strip()
+                    merged = join_sep.join(current_parts).strip()
                     if merged:
                         chunks.append(merged)
                     current_parts = []
                 chunks.extend(self._split(piece_clean, next_seps))
                 continue
 
-            candidate = sep.join([*current_parts, piece_clean]).strip() if current_parts else piece_clean
+            candidate = join_sep.join([*current_parts, piece_clean]).strip() if current_parts else piece_clean
             if self._token_counter.count_tokens(candidate) <= self._max_tokens:
                 current_parts.append(piece_clean)
             else:
-                merged = sep.join(current_parts).strip()
+                merged = join_sep.join(current_parts).strip()
                 if merged:
                     chunks.append(merged)
                 current_parts = [piece_clean]
 
         if current_parts:
-            merged = sep.join(current_parts).strip()
+            merged = join_sep.join(current_parts).strip()
             if merged:
                 chunks.append(merged)
 

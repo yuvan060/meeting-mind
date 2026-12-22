@@ -1,9 +1,10 @@
 """Meeting Ingestion Use Case (ADR-001, ADR-002, ADR-003)."""
 
 import asyncio
-from typing import Callable, List, Optional, TypeVar
+from typing import List, Optional
 
 from meeting_mind.application.dto import IngestMeetingInput, IngestMeetingOutput
+from meeting_mind.application.use_cases._gpu import GpuExecutor
 from meeting_mind.domain.entities import (
     IndexedChunk,
     IndexedMeeting,
@@ -12,14 +13,16 @@ from meeting_mind.domain.entities import (
     Participant,
     compute_content_hash,
 )
-from meeting_mind.domain.exceptions import EmptyContentError, ValidationError
+from meeting_mind.domain.exceptions import (
+    DuplicateMeetingError,
+    EmptyContentError,
+    ValidationError,
+)
 from meeting_mind.domain.ports.chunker import ChunkingStrategy
 from meeting_mind.domain.ports.embedder import DenseEmbedder, SparseEmbedder
 from meeting_mind.domain.ports.enricher import ContextEnricher
 from meeting_mind.domain.ports.repository import MeetingRepository
 from meeting_mind.domain.ports.token_counter import TokenCounter
-
-T = TypeVar("T")
 
 
 class IngestMeetingUseCase:
@@ -36,7 +39,7 @@ class IngestMeetingUseCase:
         sparse_embedder: SparseEmbedder,
         token_counter: TokenCounter,
         repository: MeetingRepository,
-        max_embed_tokens: int = 512,
+        max_embed_tokens: int = 510,
         gpu_semaphore: Optional[asyncio.Semaphore] = None,
     ) -> None:
         self._chunker = chunker
@@ -46,12 +49,15 @@ class IngestMeetingUseCase:
         self._token_counter = token_counter
         self._repository = repository
         self._max_embed_tokens = max_embed_tokens
-        # Serialize GPU inference across requests to fit safely inside 4 GB VRAM
-        self._gpu_semaphore = gpu_semaphore or asyncio.Semaphore(1)
+        self._gpu = GpuExecutor(gpu_semaphore)
 
-    async def _run_gpu(self, fn: Callable[..., T], *args: object) -> T:
-        async with self._gpu_semaphore:
-            return await asyncio.to_thread(fn, *args)
+    async def _duplicate_output(self, existing: Meeting) -> IngestMeetingOutput:
+        chunk_count = await self._repository.count_chunks(existing.user_id, existing.meeting_id)
+        return IngestMeetingOutput(
+            meeting=existing,
+            chunk_count=chunk_count,
+            duplicate=True,
+        )
 
     async def execute(self, cmd: IngestMeetingInput) -> IngestMeetingOutput:
         clean_title = cmd.title.strip()
@@ -63,20 +69,15 @@ class IngestMeetingUseCase:
 
         content_hash = compute_content_hash(clean_title, clean_content)
 
-        # Idempotent deduplication per tenant/user
+        # Idempotent pre-check per tenant/user
         existing = await self._repository.find_by_content_hash(cmd.user_id, content_hash)
         if existing is not None:
-            return IngestMeetingOutput(
-                meeting=existing,
-                chunk_count=0,
-                duplicate=True,
-            )
+            return await self._duplicate_output(existing)
 
         try:
             participants = tuple(
                 Participant(owner_user_id=cmd.user_id, name=p.name, email=p.email)
                 for p in cmd.participants
-                if p.name.strip()
             )
             meeting = Meeting(
                 user_id=cmd.user_id,
@@ -87,7 +88,7 @@ class IngestMeetingUseCase:
                 platform=cmd.platform,
                 meeting_date=cmd.meeting_date,
                 participants=participants,
-                tags=tuple(t.strip() for t in cmd.tags if t.strip()),
+                tags=cmd.tags,
             )
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
@@ -110,7 +111,7 @@ class IngestMeetingUseCase:
         # Offload remote Gemini HTTP or template enrichment off the async event loop
         enriched_chunks = await asyncio.to_thread(self._enricher.enrich, meeting, raw_chunks)
 
-        # Enforce hard 512-token ceiling before sending text to bge-large / SPLADE
+        # Enforce hard WordPiece ceiling before sending text to bge-large / SPLADE
         meeting_text = self._token_counter.truncate(
             meeting.summary_text_for_embedding(),
             self._max_embed_tokens,
@@ -123,10 +124,10 @@ class IngestMeetingUseCase:
             for chunk in enriched_chunks
         ]
 
-        meeting_dense = await self._run_gpu(self._dense_embedder.embed_documents, [meeting_text])
-        meeting_sparse = await self._run_gpu(self._sparse_embedder.embed_documents, [meeting_text])
-        chunk_dense_list = await self._run_gpu(self._dense_embedder.embed_documents, chunk_texts)
-        chunk_sparse_list = await self._run_gpu(self._sparse_embedder.embed_documents, chunk_texts)
+        meeting_dense = await self._gpu.run(self._dense_embedder.embed_documents, [meeting_text])
+        meeting_sparse = await self._gpu.run(self._sparse_embedder.embed_documents, [meeting_text])
+        chunk_dense_list = await self._gpu.run(self._dense_embedder.embed_documents, chunk_texts)
+        chunk_sparse_list = await self._gpu.run(self._sparse_embedder.embed_documents, chunk_texts)
 
         indexed_meeting = IndexedMeeting(
             meeting=meeting,
@@ -142,7 +143,18 @@ class IngestMeetingUseCase:
             for chunk, d_vec, s_vec in zip(enriched_chunks, chunk_dense_list, chunk_sparse_list)
         ]
 
-        await self._repository.save_meeting(indexed_meeting, indexed_chunks)
+        try:
+            await self._repository.save_meeting(indexed_meeting, indexed_chunks)
+        except DuplicateMeetingError:
+            # Handle race condition when two identical uploads arrive concurrently ([HIGH-6])
+            concurrent_existing = await self._repository.find_by_content_hash(
+                cmd.user_id,
+                content_hash,
+            )
+            if concurrent_existing is not None:
+                return await self._duplicate_output(concurrent_existing)
+            raise
+
         return IngestMeetingOutput(
             meeting=meeting,
             chunk_count=len(indexed_chunks),

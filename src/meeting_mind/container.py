@@ -55,6 +55,7 @@ class AppContainer:
             model_name=self.settings.DENSE_MODEL_NAME,
             device=self.settings.DENSE_DEVICE,
             dtype_name=self.settings.TORCH_DTYPE,
+            batch_size=self.settings.DENSE_BATCH_SIZE,
         )
         self.sparse_embedder = SpladeSparseEmbedder(
             model_name=self.settings.SPARSE_MODEL_NAME,

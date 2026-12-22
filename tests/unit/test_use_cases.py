@@ -25,7 +25,7 @@ from meeting_mind.domain.entities import (
     SearchFilter,
     SparseVector,
 )
-from meeting_mind.domain.exceptions import EmptyContentError, ValidationError
+from meeting_mind.domain.exceptions import DuplicateMeetingError, EmptyContentError, ValidationError
 from meeting_mind.domain.ports.chunker import ChunkingStrategy
 from meeting_mind.domain.ports.embedder import DenseEmbedder, SparseEmbedder
 from meeting_mind.domain.ports.enricher import ContextEnricher
@@ -41,6 +41,16 @@ class FakeTokenCounter(TokenCounter):
     def truncate(self, text: str, max_tokens: int) -> str:
         words = text.split()
         return " ".join(words[:max_tokens])
+
+    def split_by_tokens(self, text: str, max_tokens: int) -> List[str]:
+        clean = text.strip()
+        if not clean or max_tokens <= 0:
+            return []
+        if " " not in clean:
+            step = max(1, max_tokens * 4)
+            return [clean[i : i + step] for i in range(0, len(clean), step)]
+        words = clean.split()
+        return [" ".join(words[i : i + max_tokens]) for i in range(0, len(words), max_tokens)]
 
 
 class FakeChunker(ChunkingStrategy):
@@ -113,11 +123,20 @@ class InMemoryMeetingRepository(MeetingRepository):
                 return im.meeting
         return None
 
+    async def count_chunks(self, user_id: UUID, meeting_id: UUID) -> int:
+        return sum(1 for c in self.chunks if c.chunk.user_id == user_id and c.chunk.meeting_id == meeting_id)
+
     async def save_meeting(
         self,
         indexed_meeting: IndexedMeeting,
         indexed_chunks: List[IndexedChunk],
     ) -> None:
+        for im in self.meetings.values():
+            if (
+                im.meeting.user_id == indexed_meeting.meeting.user_id
+                and im.meeting.content_hash == indexed_meeting.meeting.content_hash
+            ):
+                raise DuplicateMeetingError("Duplicate content hash")
         self.meetings[indexed_meeting.meeting.meeting_id] = indexed_meeting
         self.chunks.extend(indexed_chunks)
 
@@ -221,11 +240,53 @@ async def test_ingest_meeting_is_idempotent_and_persists_chunks():
     assert first.chunk_count == 2
     assert len(repo.chunks) == 2
 
-    # Second identical upload returns existing meeting without duplicating chunks
+    # Second identical upload returns existing meeting with actual stored chunk_count
     second = await use_case.execute(cmd)
     assert second.duplicate is True
     assert second.meeting.meeting_id == first.meeting.meeting_id
+    assert second.chunk_count == 2
     assert len(repo.chunks) == 2
+
+
+@pytest.mark.asyncio
+async def test_ingest_handles_concurrent_unique_violation_race_idempotently():
+    repo = InMemoryMeetingRepository()
+    existing_meeting = Meeting(user_id=uuid4(), title="Race Sync", raw_content="Same content")
+    await repo.save_meeting(
+        IndexedMeeting(existing_meeting, (0.1,), SparseVector({1: 1.0})),
+        [IndexedChunk(MeetingChunk(existing_meeting.meeting_id, existing_meeting.user_id, "C0", 0), (0.1,), SparseVector({1: 1.0}))],
+    )
+
+    # Simulate race: pre-check misses, then save_meeting raises DuplicateMeetingError
+    original_find = repo.find_by_content_hash
+    call_counter = {"n": 0}
+
+    async def racing_find(user_id: UUID, content_hash: str):
+        call_counter["n"] += 1
+        if call_counter["n"] == 1:
+            return None
+        return await original_find(user_id, content_hash)
+
+    repo.find_by_content_hash = racing_find  # type: ignore[method-assign]
+
+    use_case = IngestMeetingUseCase(
+        chunker=FakeChunker(),
+        enricher=FakeEnricher(),
+        dense_embedder=FakeDenseEmbedder(),
+        sparse_embedder=FakeSparseEmbedder(),
+        token_counter=FakeTokenCounter(),
+        repository=repo,
+    )
+    out = await use_case.execute(
+        IngestMeetingInput(
+            user_id=existing_meeting.user_id,
+            title="Race Sync",
+            raw_content="Same content",
+        )
+    )
+    assert out.duplicate is True
+    assert out.meeting.meeting_id == existing_meeting.meeting_id
+    assert out.chunk_count == 1
 
 
 @pytest.mark.asyncio
