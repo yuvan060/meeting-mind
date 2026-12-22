@@ -344,31 +344,37 @@ class PostgresMeetingRepository(MeetingRepository):
             WITH q AS (
                 SELECT NULLIF(replace(plainto_tsquery('english', %(query_text)s)::text, ' & ', ' | '), '')::tsquery AS tsq
             ),
-            dense_hits AS (
+            dense_raw AS (
                 SELECT m.meeting_id,
-                       ROW_NUMBER() OVER (
-                           ORDER BY m.dense_vec <=> %(dense_vec)s::vector ASC, m.meeting_id ASC
-                       ) AS dense_rank
+                       (m.dense_vec <=> %(dense_vec)s::vector) AS dist
                 FROM meetings m
                 WHERE m.user_id = %(user_id)s
                   AND m.dense_vec IS NOT NULL
                   {filter_sql}
-                ORDER BY m.dense_vec <=> %(dense_vec)s::vector ASC, m.meeting_id ASC
+                ORDER BY m.dense_vec <=> %(dense_vec)s::vector ASC
                 LIMIT %(branch_limit)s
             ),
-            sparse_hits AS (
+            dense_hits AS (
+                SELECT meeting_id,
+                       ROW_NUMBER() OVER (ORDER BY dist ASC, meeting_id ASC) AS dense_rank
+                FROM dense_raw
+            ),
+            sparse_raw AS (
                 SELECT m.meeting_id,
-                       ROW_NUMBER() OVER (
-                           ORDER BY m.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, m.meeting_id ASC
-                       ) AS sparse_rank
+                       (m.sparse_vec <#> %(sparse_vec)s::sparsevec) AS dist
                 FROM meetings m
                 WHERE %(has_sparse)s
                   AND m.user_id = %(user_id)s
                   AND m.sparse_vec IS NOT NULL
                   AND (m.sparse_vec <#> %(sparse_vec)s::sparsevec) < 0
                   {filter_sql}
-                ORDER BY m.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, m.meeting_id ASC
+                ORDER BY m.sparse_vec <#> %(sparse_vec)s::sparsevec ASC
                 LIMIT %(branch_limit)s
+            ),
+            sparse_hits AS (
+                SELECT meeting_id,
+                       ROW_NUMBER() OVER (ORDER BY dist ASC, meeting_id ASC) AS sparse_rank
+                FROM sparse_raw
             ),
             keyword_hits AS (
                 SELECT m.meeting_id,
@@ -444,24 +450,25 @@ class PostgresMeetingRepository(MeetingRepository):
             WITH q AS (
                 SELECT NULLIF(replace(plainto_tsquery('english', %(query_text)s)::text, ' & ', ' | '), '')::tsquery AS tsq
             ),
-            dense_hits AS (
+            dense_raw AS (
                 SELECT c.chunk_id,
-                       ROW_NUMBER() OVER (
-                           ORDER BY c.dense_vec <=> %(dense_vec)s::vector ASC, c.chunk_id ASC
-                       ) AS dense_rank
+                       (c.dense_vec <=> %(dense_vec)s::vector) AS dist
                 FROM chunks c
                 {meeting_join}
                 WHERE c.user_id = %(user_id)s
                   AND c.dense_vec IS NOT NULL
                   {filter_sql}
-                ORDER BY c.dense_vec <=> %(dense_vec)s::vector ASC, c.chunk_id ASC
+                ORDER BY c.dense_vec <=> %(dense_vec)s::vector ASC
                 LIMIT %(branch_limit)s
             ),
-            sparse_hits AS (
+            dense_hits AS (
+                SELECT chunk_id,
+                       ROW_NUMBER() OVER (ORDER BY dist ASC, chunk_id ASC) AS dense_rank
+                FROM dense_raw
+            ),
+            sparse_raw AS (
                 SELECT c.chunk_id,
-                       ROW_NUMBER() OVER (
-                           ORDER BY c.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, c.chunk_id ASC
-                       ) AS sparse_rank
+                       (c.sparse_vec <#> %(sparse_vec)s::sparsevec) AS dist
                 FROM chunks c
                 {meeting_join}
                 WHERE %(has_sparse)s
@@ -469,8 +476,13 @@ class PostgresMeetingRepository(MeetingRepository):
                   AND c.sparse_vec IS NOT NULL
                   AND (c.sparse_vec <#> %(sparse_vec)s::sparsevec) < 0
                   {filter_sql}
-                ORDER BY c.sparse_vec <#> %(sparse_vec)s::sparsevec ASC, c.chunk_id ASC
+                ORDER BY c.sparse_vec <#> %(sparse_vec)s::sparsevec ASC
                 LIMIT %(branch_limit)s
+            ),
+            sparse_hits AS (
+                SELECT chunk_id,
+                       ROW_NUMBER() OVER (ORDER BY dist ASC, chunk_id ASC) AS sparse_rank
+                FROM sparse_raw
             ),
             keyword_hits AS (
                 SELECT c.chunk_id,
