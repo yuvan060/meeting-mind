@@ -154,20 +154,21 @@ All technology and design decisions live in [`docs/decisions/`](./docs/decisions
 - [ADR-004](./docs/decisions/004-hierarchical-retrieval.md): Hierarchical Retrieval (1-Step Soft Boost via 4-Way RRF)
 - [ADR-005](./docs/decisions/005-technology-stack.md): Technology Stack & 4 GB VRAM Budget
 - [ADR-006](./docs/decisions/006-framework-structure.md): Clean/Hexagonal Architecture & Single-Daemon Topology
+- [ADR-007](./docs/decisions/007-ann-hnsw-evaluation.md): ANN (HNSW) Recall Benchmark & Parameter Tuning
 
 ---
 
-## 6. TODOs & Evaluation Roadmap
+## 6. Evaluation Reports & Roadmap
 
-- [ ] **Analyze & Benchmark Retrieval Quality (Replace Fixed Magic Numbers)**:
+- [x] **Calculate ANN Recall for HNSW Indexes ([ADR-007](./docs/decisions/007-ann-hnsw-evaluation.md), [Full Benchmark Report](./docs/benchmarks/ann-recall-report.md))**:
+  - Benchmarked `1,750` GTX 1650 `BF16` chunks × `50` queries in isolated schema `ann_eval` across `(m, ef_construction) ∈ {(8,32), (16,64), (24,100), (32,128)}`, `ef_search ∈ {10..200}`, `K ∈ {5, 10, 20, 60}`, and filtered `hnsw.iterative_scan`.
+  - **Findings Applied**: Exact `Seq Scan` (`~7.6 ms` dense) beats forced HNSW (`~14.2 ms` dense) at small scale, so HNSW DDL stays deferred in `schema.sql` below ~5k–10k chunks with tuned `(m=16, ef_construction=64)`. Query transactions now enforce `HNSW_EF_SEARCH=80` (`>= branch_limit=60`), `HNSW_ITERATIVE_SCAN=relaxed_order` (recovering 5%-tenant filtered Recall@20 from `10.4%/9.3%` to `99.9%/100.0%`), and single-key inner CTEs (`dense_raw`/`sparse_raw`) preserving HNSW `Index Scan` eligibility.
+- [ ] **Analyze & Benchmark RAG Retrieval Quality (Blueprint in [RAG Evaluation Guide](./docs/rag-evaluation-pipeline.md))**:
   - Currently RRF `k=60`, `branch_limit=60`, `candidate_k=20`, `top_k=5`, and token budgets (`380`/`100`) are starting defaults.
-  - Build a labeled evaluation dataset (20–50 realistic queries + expected chunks) and measure **Recall@K**, **MRR**, and **NDCG@10** across:
+  - Build a labeled evaluation dataset (30–50 realistic queries + graded gold chunks) and measure **Recall@K**, **MRR**, and **NDCG@5** across:
     - **1-Step Soft Boost** vs **2-Step Hard Filter**
     - **Metadata-Only Level-1** vs **`MaxP`** vs **`SumP`** meeting aggregation
     - **4-Way RRF** vs **Normalized Weighted Sum** vs **Multiplicative Boost**
     - **With vs Without `tsvector` keyword search** alongside SPLADE (testing acronyms, ticket IDs, exact names)
-- [ ] **Calculate ANN Recall for HNSW Indexes**:
-  - Add HNSW indexes on `dense_vec` (`vector_cosine_ops`) and `sparse_vec` (`sparsevec_ip_ops`) in PostgreSQL.
-  - Benchmark **HNSW Recall@K** against exact brute-force search (`SET enable_indexscan = off`) while tuning `m`, `ef_construction`, `hnsw.ef_search`, and `hnsw.iterative_scan` (`pgvector 0.8.6`).
 - [ ] **Raw Transcript Ingestion**: Add LLM topic-segmentation pre-pass before chunking raw speaker-turn transcripts.
 - [ ] **Multi-Tenancy Phase 2**: Add `users` table, JWT issuance/validation middleware, and strict `user_id` isolation (`DEFAULT_USER_ID` is already non-nullable in Phase 1).

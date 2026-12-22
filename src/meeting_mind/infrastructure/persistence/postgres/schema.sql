@@ -71,3 +71,13 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE INDEX IF NOT EXISTS idx_chunks_meeting ON chunks (meeting_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_user ON chunks (user_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING gin(content_tsv);
+
+-- Deferred HNSW Vector Indexes (ADR-005, ADR-007):
+-- Keep deferred below ~5k-10k chunks: at 1,750 chunks exact Seq Scan (~7.6 ms dense / ~2.3 ms sparse)
+-- outperformed forced HNSW (~14.2 ms dense) with 100% recall. When scaling beyond ~5k-10k chunks,
+-- build with (m = 16, ef_construction = 64) and keep HNSW_EF_SEARCH >= 80 + HNSW_ITERATIVE_SCAN=relaxed_order:
+--
+-- CREATE INDEX IF NOT EXISTS idx_chunks_dense_hnsw
+--     ON chunks USING hnsw (dense_vec vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+-- CREATE INDEX IF NOT EXISTS idx_chunks_sparse_hnsw
+--     ON chunks USING hnsw (sparse_vec sparsevec_ip_ops) WITH (m = 16, ef_construction = 64);

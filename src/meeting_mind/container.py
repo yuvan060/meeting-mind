@@ -30,7 +30,11 @@ class AppContainer:
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or Settings()
         self.pool = PostgresPool(database_url=self.settings.DATABASE_URL)
-        self.repository = PostgresMeetingRepository(pool=self.pool)
+        self.repository = PostgresMeetingRepository(
+            pool=self.pool,
+            hnsw_ef_search=self.settings.HNSW_EF_SEARCH,
+            hnsw_iterative_scan=self.settings.HNSW_ITERATIVE_SCAN,
+        )
 
         self.token_counter = HuggingFaceTokenCounter(model_name=self.settings.DENSE_MODEL_NAME)
         self.chunker = CompositeMeetingChunker(

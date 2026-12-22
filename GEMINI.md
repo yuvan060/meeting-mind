@@ -44,10 +44,9 @@
 - **Multi-Tenancy (ADR-003)**:
   - Non-nullable `user_id UUID NOT NULL` everywhere (`DEFAULT_USER_ID` in Phase 1); Phase 2 adds `users` table + JWT auth + `hnsw.iterative_scan`
 
-## Pending / Beta Evaluation TODOs
-- **Retrieval quality benchmark (20–50 labeled queries)**: Measure Recall@K, MRR, NDCG@10 comparing 1-step vs 2-step, metadata Level-1 vs `MaxP` vs `SumP`, 4-way RRF vs normalized weighted sum, and with/without `tsvector`
-- **HNSW ANN Recall analysis**: Add HNSW indexes (`vector_cosine_ops`, `sparsevec_ip_ops`) and calculate ANN Recall@K vs exact brute-force scan while tuning `m`, `ef_construction`, `hnsw.ef_search`, and `hnsw.iterative_scan`
-- **LLD & Implementation**: Design component interactions and build `domain/` → `application/` → `infrastructure/` → `presentation/` step by step
+## Completed Evaluation & Pending TODOs
+- **ANN HNSW Recall Benchmark (Completed — ADR-007, `docs/benchmarks/ann-recall-report.md`)**: Swept `1,750` GTX 1650 `BF16` chunks × `50` queries in `ann_eval`; kept HNSW DDL deferred in `schema.sql` below ~5k–10k chunks with optimal `(m=16, ef_construction=64)`, raised `HNSW_EF_SEARCH=80`, enabled `HNSW_ITERATIVE_SCAN=relaxed_order`, and fixed multi-column `ORDER BY` via inner single-key CTEs (`dense_raw`/`sparse_raw`).
+- **Retrieval quality benchmark (Blueprint in `docs/rag-evaluation-pipeline.md`)**: Build 30–50 labeled queries measuring Recall@K, MRR, NDCG@5 comparing 1-step vs 2-step, metadata Level-1 vs `MaxP` vs `SumP`, 4-way RRF vs normalized weighted sum, and with/without `tsvector`.
 
 ## Meeting Platforms Targeted
 - Google Meet, Zoom, Microsoft Teams

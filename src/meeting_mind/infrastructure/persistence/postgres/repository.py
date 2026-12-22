@@ -37,8 +37,34 @@ logger = logging.getLogger(__name__)
 class PostgresMeetingRepository(MeetingRepository):
     """Concrete MeetingRepository backed by PostgreSQL 16 + pgvector."""
 
-    def __init__(self, pool: PostgresPool) -> None:
+    VALID_ITERATIVE_MODES = ("off", "relaxed_order", "strict_order")
+
+    def __init__(
+        self,
+        pool: PostgresPool,
+        hnsw_ef_search: int = 80,
+        hnsw_iterative_scan: str = "relaxed_order",
+    ) -> None:
+        if hnsw_ef_search < 1:
+            raise ValueError("hnsw_ef_search must be >= 1.")
+        if hnsw_iterative_scan not in self.VALID_ITERATIVE_MODES:
+            raise ValueError(
+                f"Invalid hnsw_iterative_scan={hnsw_iterative_scan!r}; expected one of {self.VALID_ITERATIVE_MODES}."
+            )
         self._pool = pool
+        self._hnsw_ef_search = int(hnsw_ef_search)
+        self._hnsw_iterative_scan = hnsw_iterative_scan
+
+    async def _apply_hnsw_session_params(
+        self,
+        cur: psycopg.AsyncCursor[Any],
+        branch_limit: int,
+    ) -> None:
+        # Ensure ef_search always exceeds branch_limit so sparse/dense K=60 avoids tail collapse,
+        # and enable relaxed_order iterative scans so filtered tenant queries do not starve ([ADR-007]).
+        eff_ef_search = max(self._hnsw_ef_search, int(branch_limit))
+        await cur.execute(f"SET LOCAL hnsw.ef_search = {eff_ef_search}")
+        await cur.execute(f"SET LOCAL hnsw.iterative_scan = '{self._hnsw_iterative_scan}'")
 
     def _build_meeting_filters(
         self,
@@ -407,9 +433,11 @@ class PostgresMeetingRepository(MeetingRepository):
 
         try:
             async with self._pool.connection() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(sql, params)
-                    rows = await cur.fetchall()
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await self._apply_hnsw_session_params(cur, branch_limit)
+                        await cur.execute(sql, params)
+                        rows = await cur.fetchall()
             return [
                 MeetingSignalHit(
                     meeting_id=r["meeting_id"],
@@ -520,9 +548,11 @@ class PostgresMeetingRepository(MeetingRepository):
 
         try:
             async with self._pool.connection() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(sql, params)
-                    rows = await cur.fetchall()
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await self._apply_hnsw_session_params(cur, branch_limit)
+                        await cur.execute(sql, params)
+                        rows = await cur.fetchall()
             return [
                 ChunkSignalHit(
                     chunk=MeetingChunk(

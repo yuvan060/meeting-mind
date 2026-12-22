@@ -36,10 +36,10 @@ At query time:
 - ✅ `OR`-based `tsvector` on `section_title + content` captures exact ticket IDs/names without `AND` zero-match collapse
 - ❌ Doesn't automatically pull in supporting chunks (like keyword-less Action Items) that missed global Top-N (to be benchmarked against 2-Step Hard Filter in beta evaluation)
 
-## Evaluation & Beta Experiments (TODO)
-Once the baseline pipeline is implemented, benchmark on a 20–50 query labeled dataset:
-- **1-Step Soft Boost** vs. **2-Step Hard Filter**
-- **Metadata-only Level-1** vs. **`MaxP`** vs. **`SumP`**
-- **4-Way RRF** vs. **Normalized Weighted Sum** vs. **Multiplicative Boost**
-- **With vs. Without `tsvector`** alongside SPLADE
-- **HNSW ANN Recall@K** vs. exact scan
+## Evaluation & Beta Experiments
+- **HNSW ANN Recall vs. Exact Scan (Completed — [ADR-007](./007-ann-hnsw-evaluation.md), [`ann-recall-report.md`](../benchmarks/ann-recall-report.md))**: Measured across `1,750` GTX 1650 `BF16` chunks × `50` queries; proved Exact Scan wins below ~5k–10k chunks, tuned `(m=16, ef_construction=64)`, raised `HNSW_EF_SEARCH=80` (`>= branch_limit=60`), enabled `HNSW_ITERATIVE_SCAN=relaxed_order`, and fixed multi-column `ORDER BY` HNSW bypass via inner `dense_raw` / `sparse_raw` CTEs.
+- **RAG Retrieval Ablation Blueprint (Documented — [`rag-evaluation-pipeline.md`](../rag-evaluation-pipeline.md))**: Ready to benchmark on a 30–50 query golden set across:
+  - **1-Step Soft Boost** vs. **2-Step Hard Filter**
+  - **Metadata-only Level-1** vs. **`MaxP`** vs. **`SumP`**
+  - **4-Way RRF** vs. **Normalized Weighted Sum** vs. **Multiplicative Boost**
+  - **With vs. Without `tsvector`** alongside SPLADE

@@ -195,5 +195,56 @@ def render_markdown_report(summary: AnnBenchmarkSummary) -> str:
                 f"{r.starved_queries}/{r.total_queries} | {r.ann_p50_ms:.2f} | `{r.plan_node}` |"
             )
 
+    def _find_row(modality: str, mode: str, filter_label: str, m: int, ef_search: int, iterative_scan: str, k: int):
+        for row in summary.sweep_rows:
+            if (
+                row.modality == modality
+                and row.mode == mode
+                and row.filter_label == filter_label
+                and row.m == m
+                and row.ef_search == ef_search
+                and row.iterative_scan == iterative_scan
+                and row.k == k
+            ):
+                return row
+        return None
+
+    sparse_m8_40 = _find_row("sparse", "hnsw_forced", "unfiltered", 8, 40, "off", 60)
+    sparse_m8_80 = _find_row("sparse", "hnsw_forced", "unfiltered", 8, 80, "off", 60)
+    t5_d_off = _find_row("dense", "filtered_hnsw", "tenant_5pct", 16, 40, "off", 20)
+    t5_s_off = _find_row("sparse", "filtered_hnsw", "tenant_5pct", 16, 40, "off", 20)
+    t5_d_rel = _find_row("dense", "filtered_hnsw", "tenant_5pct", 16, 40, "relaxed_order", 20)
+    t5_s_rel = _find_row("sparse", "filtered_hnsw", "tenant_5pct", 16, 40, "relaxed_order", 20)
+
+    sparse_note = (
+        f" (`{sparse_m8_40.recall_mean:.4f}` at `m = 8, ef_search = 40`, jumping to `{sparse_m8_80.recall_mean:.4f}` at `ef_search = 80`)"
+        if sparse_m8_40 and sparse_m8_80
+        else ""
+    )
+    filtered_note = (
+        f": with `iterative_scan = off`, a 5% tenant filter (`tenant_5pct`) collapsed Recall@20 to "
+        f"**`{t5_d_off.recall_mean:.4f}`** (dense) and **`{t5_s_off.recall_mean:.4f}`** (sparse) with "
+        f"`{t5_d_off.starved_queries}/{t5_d_off.total_queries}` starved queries; `relaxed_order` recovered Recall@20 to "
+        f"**`{t5_d_rel.recall_mean:.4f}`** (dense) and **`{t5_s_rel.recall_mean:.4f}`** (sparse) with "
+        f"`{t5_d_rel.starved_queries}/{t5_d_rel.total_queries}` starved queries."
+        if t5_d_off and t5_s_off and t5_d_rel and t5_s_rel
+        else "."
+    )
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 5. Key Empirical Takeaways & Tuned Numbers (ADR-007)",
+            "",
+            "- **Keep HNSW Deferred Below ~5k–10k Chunks**: At current corpus sizes (`1,750` chunks), PostgreSQL's planner naturally picks `Seq Scan` (`100%` exact recall, faster than forced dense HNSW random graph traversal). Enable HNSW once corpus scale justifies graph traversal.",
+            "- **Recommended Build Parameters**: `m = 16, ef_construction = 64` hits `1.0000` recall across all tested `ef_search` values on both `vector_cosine_ops` and `sparsevec_ip_ops` (with ~5x smaller index footprint for sparse) without thin-graph sparse disconnects (`m = 8`).",
+            f"- **Search-Time Tuning (`HNSW_EF_SEARCH = 80`)**: Always keep `hnsw.ef_search >= branch_limit` (`60` default); `pgvector`'s default `ef_search = 40` caps `LIMIT 60` candidate exploration and degrades thin-graph sparse recall{sparse_note}.",
+            f"- **Filtered Search Fix (`HNSW_ITERATIVE_SCAN = relaxed_order`)**: Prevents post-filter starvation under selective `WHERE` clauses{filtered_note}",
+            "- **Single-Key Inner CTE Ordering**: Never place tie-breakers like `, chunk_id ASC` inside the `ORDER BY vector_col <=> q ASC LIMIT K` clause; keep the vector `LIMIT` query single-key in `dense_raw` / `sparse_raw` and apply `ROW_NUMBER() OVER (ORDER BY dist ASC, chunk_id ASC)` outside so HNSW `Index Scan` stays eligible.",
+        ]
+    )
+
     lines.append("")
     return "\n".join(lines)

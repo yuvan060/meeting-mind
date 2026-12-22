@@ -1,6 +1,6 @@
 """Application Settings loaded from .env (Infrastructure boundary)."""
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 from uuid import UUID
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     MAX_CHUNK_TOKENS: int = 380
     MAX_PREFIX_TOKENS: int = 100
     MAX_EMBED_TOKENS: int = 510
+
+    # pgvector HNSW Query Tuning (ADR-007 empirical defaults: ef_search >= branch_limit, iterative_scan on)
+    HNSW_EF_SEARCH: int = 80
+    HNSW_ITERATIVE_SCAN: Literal["off", "relaxed_order", "strict_order"] = "relaxed_order"
 
     # FastAPI Server, CORS & Thin MCP Client
     HOST: str = "127.0.0.1"

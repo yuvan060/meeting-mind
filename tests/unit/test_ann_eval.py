@@ -138,3 +138,81 @@ def test_schema_helpers_and_markdown_report_rendering():
     assert "# ANN Recall vs. Exact Scan Benchmark Report" in md
     assert "0.9850" in md
     assert "Index Scan (idx_ann_hnsw_dense)" in md
+    assert "HNSW_ITERATIVE_SCAN = relaxed_order" in md
+
+
+@pytest.mark.asyncio
+async def test_postgres_repository_applies_hnsw_gucs_and_single_key_inner_cte():
+    from contextlib import asynccontextmanager
+    from uuid import uuid4
+
+    from meeting_mind.domain.entities import SparseVector
+    from meeting_mind.infrastructure.config import Settings
+    from meeting_mind.infrastructure.persistence.postgres.repository import PostgresMeetingRepository
+
+    assert Settings().HNSW_EF_SEARCH == 80
+    assert Settings().HNSW_ITERATIVE_SCAN == "relaxed_order"
+
+    executed_sql = []
+
+    class _FakeCursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, sql, params=None):
+            executed_sql.append((str(sql), params))
+
+        async def fetchall(self):
+            return []
+
+    class _FakeConn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        def cursor(self):
+            return _FakeCursor()
+
+    class _FakePool:
+        @asynccontextmanager
+        async def connection(self):
+            yield _FakeConn()
+
+    with pytest.raises(ValueError):
+        PostgresMeetingRepository(pool=_FakePool(), hnsw_ef_search=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        PostgresMeetingRepository(pool=_FakePool(), hnsw_iterative_scan="invalid")  # type: ignore[arg-type]
+
+    repo = PostgresMeetingRepository(pool=_FakePool())  # type: ignore[arg-type]
+    uid = uuid4()
+    await repo.search_chunks(
+        user_id=uid,
+        query_text="OAuth2 PKCE",
+        dense_vector=[0.1, 0.2],
+        sparse_vector=SparseVector(weights={1: 1.0}, dimensions=30522),
+        branch_limit=60,
+    )
+
+    statements = [s for s, _ in executed_sql]
+    assert "SET LOCAL hnsw.ef_search = 80" in statements
+    assert "SET LOCAL hnsw.iterative_scan = 'relaxed_order'" in statements
+
+    # When branch_limit exceeds configured HNSW_EF_SEARCH, repository raises ef_search automatically
+    executed_sql.clear()
+    await repo.search_meetings(
+        user_id=uid,
+        query_text="OAuth2 PKCE",
+        dense_vector=[0.1, 0.2],
+        sparse_vector=SparseVector(weights={1: 1.0}, dimensions=30522),
+        branch_limit=120,
+    )
+    statements_high_limit = [s for s, _ in executed_sql]
+    assert "SET LOCAL hnsw.ef_search = 120" in statements_high_limit
+
+    search_sql = statements_high_limit[-1]
+    assert "dense_raw AS (" in search_sql
+    assert "sparse_raw AS (" in search_sql
+    assert "ORDER BY m.dense_vec <=> %(dense_vec)s::vector ASC\n                LIMIT %(branch_limit)s" in search_sql
