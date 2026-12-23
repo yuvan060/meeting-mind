@@ -34,7 +34,7 @@ If the system scales to multiple users, we need to handle authentication, data i
 
 ## Key Schema & Index Decision
 - Never allow `user_id IS NULL` in queries or schema (`WHERE user_id = NULL` evaluates to `UNKNOWN` in SQL and invites silent filter-bypass bugs).
-- Enforced `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` per search transaction in [`PostgresMeetingRepository`](../../src/meeting_mind/infrastructure/persistence/postgres/repository.py): verified in [ADR-007](./007-ann-hnsw-evaluation.md) where a `5%` tenant filter collapsed HNSW Recall@20 to `10.4%` dense / `9.3%` sparse (`50/50` starved) when `off`, and `relaxed_order` recovered Recall@20 to **`99.9%` dense / `100.0%` sparse** (`0/50` starved).
+- Enforced `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` per search transaction in [`PostgresMeetingRepository`](../../src/meeting_mind/infrastructure/persistence/postgres/repository.py): verified in [ADR-007](./007-ann-hnsw-evaluation.md) where a `5%` tenant filter collapsed HNSW Recall@20 to `11.3%` dense / `9.3%` sparse (`50/50` starved) when `off`, and `relaxed_order` recovered Recall@20 to **`99.9%` dense / `100.0%` sparse** (`0/50` starved).
 
 ## Trade-offs
 - ✅ Zero auth overhead while learning and building Phase 1

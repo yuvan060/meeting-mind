@@ -1,9 +1,10 @@
 """
 Deterministic Synthetic Meeting Corpus & Query Generator for ANN Benchmarking.
 
-Produces ~250 multi-section realistic Markdown meetings (~1,500 chunks under
-CompositeMeetingChunker) across 20 engineering topics, 3 platforms, and 4 tenants
-with controlled selectivity skew (5% / 15% / 30% / 50%) plus 50 realistic queries.
+Produces ~250 multi-section realistic Markdown meetings (~1,750 chunks under
+CompositeMeetingChunker: H1 header + 6 H2 sections/meeting) across 20 engineering
+topics, 3 platforms, and 4 tenants with controlled selectivity skew
+(5% / 15% / 30% / 50%) plus 50 realistic queries.
 """
 
 from dataclasses import dataclass

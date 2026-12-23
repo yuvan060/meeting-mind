@@ -1,7 +1,7 @@
--- Meeting Mind PostgreSQL Schema (ADR-003, ADR-004, ADR-005)
+-- Meeting Mind PostgreSQL Schema (ADR-003, ADR-004, ADR-005, ADR-007)
 -- Normalized participants (3NF), idempotent content_hash, non-nullable user_id,
 -- hybrid dense (1024-d) + sparse (30522-d) + full-text tsvector search.
--- Note: HNSW vector indexes are deferred to our Evaluation Benchmark TODO.
+-- HNSW vector indexes stay intentionally deferred below ~5k-10k chunks (see bottom DDL & ADR-007).
 
 CREATE EXTENSION IF NOT EXISTS "vector";
 

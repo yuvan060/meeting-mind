@@ -1,5 +1,8 @@
 # How to Build a RAG Evaluation Pipeline for Meeting Mind
 
+> **Status: Design Blueprint (Planned — Not Yet Implemented)**  
+> The `eval/rag/` harness and golden dataset below are the target design for our next evaluation phase (not yet committed in code). Our implemented ANN HNSW benchmark sits in [`eval/ann/`](../eval/ann/runner.py).
+
 > **Learning-First Guide**: Measuring retrieval and RAG quality quantitatively lets us replace gut feel and fixed magic numbers (`rrf_k=60`, `branch_limit=60`, `candidate_k=20`, `top_k=5`) with evidence. This document covers **why** staged RAG evaluation matters, the math behind every metric, how to construct a reliable golden dataset, and how to architect the ablation harness inside our Clean Architecture codebase.
 
 ---
@@ -126,10 +129,10 @@ Never change 3 knobs at once! Hold the corpus, queries, and embeddings constant,
 
 ## 6. How to Structure the Code Cleanly in `Meeting Mind`
 
-Notice how our Clean Architecture (`ScoreFusionStrategy` + `MeetingRepository` ports) already supports plug-and-play ablation without touching `domain/`:
+Notice how our Clean Architecture (`ScoreFusionStrategy` + `MeetingRepository` ports) already supports plug-and-play ablation without touching `domain/` using this proposed layout:
 
-```
-eval/
+```text
+eval/  # (Planned RAG directory layout — see eval/ann/ for the live HNSW suite)
 ├── datasets/
 │   └── meetings_golden.jsonl         # Synthetic meetings + golden queries/grades
 └── rag/

@@ -1,10 +1,15 @@
-$source = "C:\Users\yuvan\.gemini\antigravity\scratch\meeting-mind\.tools\pgvector-extracted"
-$pg16 = "C:\Program Files\PostgreSQL\16"
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$SourceDir,
+    [string]$PgRoot = "C:\Program Files\PostgreSQL\16"
+)
 
-Write-Host "Copying vector.dll to $pg16\lib..."
-Copy-Item -Path "$source\lib\*" -Destination "$pg16\lib\" -Force
+$ErrorActionPreference = "Stop"
 
-Write-Host "Copying extension SQL & control files to $pg16\share\extension..."
-Copy-Item -Path "$source\share\extension\*" -Destination "$pg16\share\extension\" -Force
+Write-Host "Copying vector.dll to $PgRoot\lib..."
+Copy-Item -Path (Join-Path $SourceDir "lib\*") -Destination (Join-Path $PgRoot "lib\") -Force
+
+Write-Host "Copying extension SQL & control files to $PgRoot\share\extension..."
+Copy-Item -Path (Join-Path $SourceDir "share\extension\*") -Destination (Join-Path $PgRoot "share\extension\") -Force
 
 Write-Host "pgvector installation completed successfully!"

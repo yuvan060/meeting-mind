@@ -17,7 +17,7 @@ Meeting summaries need to be chunked before embedding. Both `BAAI/bge-large-en-v
 - **Unknown/unstructured or oversized sections** → Recursive splitting (respects natural text boundaries)
 - **Token Budgeting (WordPiece-Aware)**: Enforce chunk sizes using the actual BERT WordPiece tokenizer (`max_chunk_tokens ≈ 380`), reserving headroom (`max_prefix_tokens ≈ 100`) so `context_prefix + content` stays strictly `<= 512` tokens.
 - **Batched Contextual Enrichment**:
-  - Send all chunks of a meeting to **Google Gemini** in **1 batched structured JSON call** per meeting (instead of 1 sequential call per chunk).
+  - Send chunks of a meeting to **Google Gemini** in batched structured JSON calls (`batch_size = 15` chunks per call, rather than 1 sequential call per chunk).
   - Include an `ENABLE_CLOUD_ENRICHMENT` toggle (`true`/`false`) for privacy-sensitive meetings.
   - Fall back automatically per-chunk to a deterministic metadata template (`Title | Section | Date | Participants`) when Gemini is disabled, missing a key, or rate-limited.
 
@@ -25,7 +25,7 @@ Meeting summaries need to be chunked before embedding. Both `BAAI/bge-large-en-v
 - ✅ Section-aware preserves document structure for well-formatted input
 - ✅ Recursive splitting handles any format without breaking mid-thought
 - ✅ Explicit 512-token budget eliminates silent tail truncation in `bge-large` and `SPLADE`
-- ✅ 1 batched Gemini call per meeting cuts latency and `429` rate-limit risk vs N sequential calls
+- ✅ Batched Gemini calls (`batch_size = 15`) slash ingestion latency and `429` rate-limit risk vs `N` sequential per-chunk calls
 - ✅ `ENABLE_CLOUD_ENRICHMENT=false` lets users keep confidential meetings 100% local
 - ❌ Requires loading/sharing the BERT WordPiece tokenizer inside chunking
 

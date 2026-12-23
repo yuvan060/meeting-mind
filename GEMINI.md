@@ -35,14 +35,14 @@
 - **Ingestion & Chunking (ADR-001, ADR-002)**:
   - REST API + thin MCP tool (`ingest_meeting`, `search_meetings`, plus meeting CRUD & `content_hash` deduplication)
   - Section-aware + recursive splitting, budgeted with BERT WordPiece tokenizer (`~380` chunk tokens + `~100` prefix tokens `<= 512`)
-  - **Batched** Gemini enrichment (1 structured call per meeting) with `ENABLE_CLOUD_ENRICHMENT` privacy toggle and deterministic metadata fallback
+  - **Batched** Gemini enrichment (`batch_size=15` structured chunks/call) with `ENABLE_CLOUD_ENRICHMENT` privacy toggle and deterministic metadata fallback
   - Structured summaries only for now; raw transcripts are TODO
 - **Retrieval (ADR-004)**:
   - One-step parallel search + Soft Meeting Boost via **4-Way RRF** (`dense_rank`, `sparse_rank`, `keyword_rank`, `parent_meeting_rank`) + Cross-Encoder reranking
   - Level-1 (`meetings`) uses meeting metadata 3-way RRF only (`MaxP` deferred to beta/evaluation experiments)
   - Keyword search uses `OR`-joined stemmed `tsquery` on `section_title + content` (excluding `context_prefix`)
 - **Multi-Tenancy (ADR-003)**:
-  - Non-nullable `user_id UUID NOT NULL` everywhere (`DEFAULT_USER_ID` in Phase 1); Phase 2 adds `users` table + JWT auth + `hnsw.iterative_scan`
+  - Non-nullable `user_id UUID NOT NULL` everywhere (`DEFAULT_USER_ID` in Phase 1) and `HNSW_ITERATIVE_SCAN=relaxed_order` enforced per search transaction; Phase 2 adds `users` table + JWT auth
 
 ## Completed Evaluation & Pending TODOs
 - **ANN HNSW Recall Benchmark (Completed — ADR-007, `docs/benchmarks/ann-recall-report.md`)**: Swept `1,750` GTX 1650 `BF16` chunks × `50` queries in `ann_eval`; kept HNSW DDL deferred in `schema.sql` below ~5k–10k chunks with optimal `(m=16, ef_construction=64)`, raised `HNSW_EF_SEARCH=80`, enabled `HNSW_ITERATIVE_SCAN=relaxed_order`, and fixed multi-column `ORDER BY` via inner single-key CTEs (`dense_raw`/`sparse_raw`).

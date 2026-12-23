@@ -7,10 +7,10 @@
 We need to decide how meeting summaries/transcripts enter the system from Google Meet, Zoom, and Microsoft Teams.
 
 ## Options Considered
-1. **MCP Tool for manual input** — paste/upload via LLM agent
-2. **REST API endpoint** — POST meeting data via HTTP
-3. **Platform webhooks** — auto-receive from Zoom/Teams APIs
-4. **File watcher** — watch a folder for transcript files
+1. **Option A — MCP Tool for manual input** — paste/upload via LLM agent
+2. **Option B — REST API endpoint** — POST meeting data via HTTP
+3. **Option C — Platform webhooks** — auto-receive from Zoom/Teams APIs
+4. **Option D — File watcher** — watch a folder for transcript files
 
 ## Decision
 **Option A + B combined**: MCP Tool + REST API.

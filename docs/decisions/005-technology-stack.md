@@ -9,10 +9,10 @@ We need to choose the programming language, framework, storage, embedding models
 ## Decisions
 
 ### Language, Runtime & Framework
-- **Python 3.12** with **CUDA PyTorch (`torch==2.14.1+cu130`)** (`--index-url https://download.pytorch.org/whl/cu130`)
+- **Python 3.12** (`requires-python = ">=3.11"`) with **CUDA PyTorch (`torch==2.14.1+cu130`)** (`--index-url https://download.pytorch.org/whl/cu130` before installing editable package)
 - **FastAPI** — single async HTTP daemon hosting DB pool & ML models (`127.0.0.1:8000`)
-- **MCP Python SDK** — thin `httpx` `stdio` client forwarding tool calls to FastAPI
-- **psycopg 3 (`psycopg[binary,pool]`) + `pgvector`** — async PostgreSQL driver with `WindowsSelectorEventLoopPolicy` on Windows
+- **MCP Python SDK (`mcp>=2.0.0`)** — thin `httpx` `stdio` client forwarding tool calls to FastAPI
+- **psycopg 3 (`psycopg[binary,pool]`) + `pgvector`** — async PostgreSQL driver using `asyncio.SelectorEventLoop` on Windows (`loop_factory` inside CLI)
 
 ### Storage
 - **PostgreSQL 16 with `pgvector v0.8.6`** — single database for everything:
@@ -31,12 +31,12 @@ We need to choose the programming language, framework, storage, embedding models
 - **`BAAI/bge-reranker-v2-m3`** (up to 8,192-token context; 1,024 recommended; outputs 1 scalar logit $\to$ sigmoid)
 
 ### LLM for Contextual Chunk Enrichment
-- **Google Gemini API (`gemini-2.0-flash`)** — 1 batched structured JSON call per meeting at ingestion time
+- **Google Gemini API (`gemini-2.0-flash`)** — batched structured JSON calls (`batch_size = 15` chunks/call) at ingestion time
 - Includes `ENABLE_CLOUD_ENRICHMENT` privacy toggle and deterministic metadata fallback
 
 ## Verified Hardware & VRAM Allocation (GTX 1650 `BF16` Co-Residency)
 Empirical benchmarking (`20 × ~400-token` chunks) on the **NVIDIA GeForce GTX 1650 (`sm_75`, TU117 without Tensor Cores)** uncovered a critical hardware property:
-- Native **`FP16`** GEMMs run **~4.7× slower** than `FP32`/`BF16` on GTX 1650 (`16.43 s` vs `4.00 s` for 20-chunk reranking, while CPU `FP32` took `22.96 s`).
+- Native **`FP16`** GEMMs run **~4.1× slower** than `BF16` on GTX 1650 (`16.43 s` vs `4.00 s` for 20-chunk reranking, while CPU `FP32` took `22.96 s`).
 - Running **all 3 models co-resident on GPU in `torch.bfloat16` (`bs=4`)** keeps weights compact in VRAM while utilizing full-speed FP32 CUDA compute pipes:
   - Total co-resident model weights: **`1,939.72 MiB`**
   - Dense query latency: **`45.75 ms`**
